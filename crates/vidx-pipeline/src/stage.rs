@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::manifest::Manifest;
-use vidx_core::Config;
+use vidx_core::{Config, TimeRange};
 
 /// Job context shared across all pipeline stages.
 #[derive(Debug, Clone)]
@@ -14,6 +14,8 @@ pub struct JobContext {
     pub source_path: PathBuf,
     pub out_dir: PathBuf,
     pub config: Config,
+    pub time_range: Option<TimeRange>,
+    pub cue_timestamps: Vec<f64>,
     pub manifest: Arc<Mutex<Manifest>>,
 }
 
@@ -119,6 +121,8 @@ mod tests {
             source_path: PathBuf::from("/path/to/video.mp4"),
             out_dir: temp_dir.path().to_path_buf(),
             config: Config::default(),
+            time_range: None,
+            cue_timestamps: Vec::new(),
             manifest: Arc::new(Mutex::new(manifest)),
         };
 

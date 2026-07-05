@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use vidx_core::{Config, FrameDetail, VidxError};
+use vidx_core::{Config, FrameDetail, TimeRange, VidxError};
 use vidx_media::probe;
 use vidx_pipeline::{JobContext, Manifest, run_pipeline};
 
@@ -48,6 +48,18 @@ enum Commands {
         /// Frame detail profile: transcript, efficient, balanced, or complete
         #[arg(long, value_parser = ["transcript", "efficient", "balanced", "complete"])]
         detail: Option<String>,
+
+        /// Focus range start (SS, MM:SS, or HH:MM:SS)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// Focus range end (SS, MM:SS, or HH:MM:SS)
+        #[arg(long)]
+        end: Option<String>,
+
+        /// Comma-separated absolute timestamps to pin as visual cue frames
+        #[arg(long)]
+        timestamps: Option<String>,
     },
 
     /// Inspect output of a processing job
@@ -86,8 +98,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             force,
             output,
             detail,
+            start,
+            end,
+            timestamps,
         } => {
-            process_command(video, video_id, from, to, force, output, detail).await?;
+            process_command(
+                video, video_id, from, to, force, output, detail, start, end, timestamps,
+            )
+            .await?;
         }
         Commands::Inspect { out_dir } => {
             inspect_command(out_dir).await?;
@@ -111,6 +129,9 @@ async fn process_command(
     force: bool,
     output: Option<PathBuf>,
     detail: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    timestamps: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Pre-flight checks
     check_video_exists(&video)?;
@@ -133,6 +154,8 @@ async fn process_command(
     let source_hash = vidx_core::hash::sha256_file(&video)?;
     let mut config = Config::load(None)?;
     apply_detail_override(&mut config, detail)?;
+    let time_range = build_time_range(start.as_deref(), end.as_deref())?;
+    let cue_timestamps = parse_timestamps(timestamps.as_deref())?;
     let config_hash = format!(
         "sha256:{}",
         serde_json::to_string(&config).unwrap_or_default()
@@ -156,6 +179,8 @@ async fn process_command(
         source_path: video.clone(),
         out_dir,
         config,
+        time_range,
+        cue_timestamps,
         manifest: Arc::new(Mutex::new(manifest)),
     };
 
@@ -282,6 +307,68 @@ fn apply_detail_override(
     Ok(())
 }
 
+fn build_time_range(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<Option<TimeRange>, Box<dyn std::error::Error>> {
+    let start_sec = parse_optional_time(start)?;
+    let end_sec = parse_optional_time(end)?;
+
+    if start_sec.is_none() && end_sec.is_none() {
+        return Ok(None);
+    }
+
+    let start_sec = start_sec.unwrap_or(0.0);
+    if start_sec < 0.0 {
+        return Err("--start must be non-negative".into());
+    }
+    if let Some(end_sec) = end_sec {
+        if end_sec <= start_sec {
+            return Err("--end must be greater than --start".into());
+        }
+    }
+
+    Ok(Some(TimeRange { start_sec, end_sec }))
+}
+
+fn parse_optional_time(value: Option<&str>) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    value.map(parse_time).transpose()
+}
+
+fn parse_timestamps(value: Option<&str>) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+
+    let mut timestamps = value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(parse_time)
+        .collect::<Result<Vec<_>, _>>()?;
+    if timestamps.iter().any(|timestamp| *timestamp < 0.0) {
+        return Err("--timestamps must be non-negative".into());
+    }
+    timestamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    timestamps.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    Ok(timestamps)
+}
+
+fn parse_time(value: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let parts = value.trim().split(':').collect::<Vec<_>>();
+    let seconds = match parts.as_slice() {
+        [seconds] => seconds.parse::<f64>()?,
+        [minutes, seconds] => minutes.parse::<u64>()? as f64 * 60.0 + seconds.parse::<f64>()?,
+        [hours, minutes, seconds] => {
+            hours.parse::<u64>()? as f64 * 3600.0
+                + minutes.parse::<u64>()? as f64 * 60.0
+                + seconds.parse::<f64>()?
+        }
+        _ => return Err(format!("Cannot parse time value: {value}").into()),
+    };
+    Ok(seconds)
+}
+
 fn check_video_exists(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !path.exists() {
         return Err(format!("Video file not found: {}", path.display()).into());
@@ -342,12 +429,33 @@ mod tests {
 
     #[test]
     fn test_cli_parse_process_with_detail() {
-        let args = vec!["vidx", "process", "video.mp4", "--detail", "transcript"];
+        let args = vec![
+            "vidx",
+            "process",
+            "video.mp4",
+            "--detail",
+            "transcript",
+            "--start",
+            "1:00",
+            "--end",
+            "1:30",
+            "--timestamps",
+            "1:05,1:10",
+        ];
         let cli = Cli::try_parse_from(args).unwrap();
 
         match cli.command {
-            Commands::Process { detail, .. } => {
+            Commands::Process {
+                detail,
+                start,
+                end,
+                timestamps,
+                ..
+            } => {
                 assert_eq!(detail, Some("transcript".to_string()));
+                assert_eq!(start, Some("1:00".to_string()));
+                assert_eq!(end, Some("1:30".to_string()));
+                assert_eq!(timestamps, Some("1:05,1:10".to_string()));
             }
             _ => panic!("Expected Process command"),
         }
@@ -411,5 +519,28 @@ mod tests {
         let mut config = Config::default();
         apply_detail_override(&mut config, Some("efficient".to_string())).unwrap();
         assert_eq!(config.frames.detail, FrameDetail::Efficient);
+    }
+
+    #[test]
+    fn test_parse_time_formats() {
+        assert_eq!(parse_time("30").unwrap(), 30.0);
+        assert_eq!(parse_time("1:05").unwrap(), 65.0);
+        assert_eq!(parse_time("1:02:03").unwrap(), 3723.0);
+    }
+
+    #[test]
+    fn test_parse_timestamps_sorts_and_dedupes() {
+        let timestamps = parse_timestamps(Some("90,30,30,1:05")).unwrap();
+        assert_eq!(timestamps, vec![30.0, 65.0, 90.0]);
+    }
+
+    #[test]
+    fn test_build_time_range_validates_order() {
+        let range = build_time_range(Some("1:00"), Some("1:30"))
+            .unwrap()
+            .expect("range");
+        assert_eq!(range.start_sec, 60.0);
+        assert_eq!(range.end_sec, Some(90.0));
+        assert!(build_time_range(Some("2:00"), Some("1:00")).is_err());
     }
 }

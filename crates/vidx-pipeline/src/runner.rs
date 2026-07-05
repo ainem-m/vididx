@@ -8,8 +8,8 @@ use crate::stage::JobContext;
 use vidx_asr::{AsrAdapter, WhisperCppAdapter};
 use vidx_core::{
     AnnotatedChunk, Chunk, ContentType, FrameDetail, FrameKind, ImageRef, ModalityFlags,
-    NormalizedChunk, ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TranscriptTimeline,
-    VidxError,
+    NormalizedChunk, ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TimeRange,
+    TranscriptTimeline, VidxError,
 };
 use vidx_llm::AnthropicClient;
 use vidx_media::{detect_scene_changes, detect_silence, extract_audio, extract_frames, probe};
@@ -55,6 +55,10 @@ struct FrameStageArtifact {
 struct FrameSelectionReport {
     detail: FrameDetail,
     engine: String,
+    focus_start_sec: f64,
+    focus_end_sec: f64,
+    pinned_count: usize,
+    dropped_cue_count: usize,
     candidate_count: usize,
     selected_count: usize,
     deduped_count: usize,
@@ -72,6 +76,13 @@ struct FrameRequest {
 }
 
 #[derive(Debug)]
+struct FrameRequestPlan {
+    requests: Vec<FrameRequest>,
+    pinned_count: usize,
+    dropped_cue_count: usize,
+}
+
+#[derive(Debug)]
 struct FrameCandidate {
     path: String,
     at_sec: f64,
@@ -86,7 +97,10 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
 
     let input_hash = {
         let manifest = ctx.manifest.lock().await;
-        format!("{}:{}", manifest.source_hash, manifest.config_hash)
+        format!(
+            "{}:{}:range={:?}:cues={:?}",
+            manifest.source_hash, manifest.config_hash, ctx.time_range, ctx.cue_timestamps
+        )
     };
 
     let media_probe = run_stage(&ctx, STAGES[0], &input_hash, async {
@@ -94,6 +108,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         Ok((ctx.out_dir.join("stage0_probe.json"), result))
     })
     .await?;
+    let processing_range = resolve_processing_range(ctx.time_range, media_probe.duration_sec)?;
 
     let audio_path = ctx.out_dir.join("audio").join("audio.wav");
     let stage1_payload = run_stage(&ctx, STAGES[1], &input_hash, async {
@@ -120,6 +135,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
 
     let transcript = run_stage(&ctx, STAGES[2], &input_hash, async {
         let timeline = transcribe_or_empty(&ctx, &audio_path, media_probe.has_audio).await;
+        let timeline = filter_transcript_timeline(timeline, processing_range);
         Ok((ctx.out_dir.join("stage2_asr.json"), timeline))
     })
     .await?;
@@ -151,16 +167,20 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
 
     let frame_stage = run_stage(&ctx, STAGES[5], &input_hash, async {
         let detail = ctx.config.frames.detail;
-        let budget = ctx
+        let mut budget = ctx
             .config
             .frames
-            .frame_budget_for_duration(media_probe.duration_sec);
+            .frame_budget_for_duration(processing_range.duration_sec());
         let stage = if !media_probe.has_video {
             FrameStageArtifact {
                 frames: Vec::new(),
                 selection: FrameSelectionReport {
                     detail,
                     engine: "none".to_string(),
+                    focus_start_sec: processing_range.start_sec,
+                    focus_end_sec: processing_range.end_sec,
+                    pinned_count: 0,
+                    dropped_cue_count: 0,
                     candidate_count: 0,
                     selected_count: 0,
                     deduped_count: 0,
@@ -171,12 +191,16 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
                     warning: Some("video stream not available".to_string()),
                 },
             }
-        } else if detail == FrameDetail::Transcript {
+        } else if detail == FrameDetail::Transcript && ctx.cue_timestamps.is_empty() {
             FrameStageArtifact {
                 frames: Vec::new(),
                 selection: FrameSelectionReport {
                     detail,
                     engine: "transcript_only".to_string(),
+                    focus_start_sec: processing_range.start_sec,
+                    focus_end_sec: processing_range.end_sec,
+                    pinned_count: 0,
+                    dropped_cue_count: 0,
                     candidate_count: 0,
                     selected_count: 0,
                     deduped_count: 0,
@@ -188,13 +212,19 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
                 },
             }
         } else {
-            let requests = build_frame_requests(
-                media_probe.duration_sec,
+            let request_plan = build_frame_requests(
+                processing_range,
                 &scenes,
                 ctx.config.frames.periodic_interval_sec,
+                detail != FrameDetail::Transcript,
+                &ctx.cue_timestamps,
             );
+            if let Some(max_frames) = budget.as_mut() {
+                *max_frames = (*max_frames).max(request_plan.pinned_count);
+            }
             let out_dir = ctx.out_dir.join("images").join(&ctx.video_id);
-            let stamps = requests
+            let stamps = request_plan
+                .requests
                 .iter()
                 .map(|request| request.at_sec)
                 .collect::<Vec<_>>();
@@ -208,7 +238,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
             .await?;
             let candidates = paths
                 .into_iter()
-                .zip(requests.into_iter())
+                .zip(request_plan.requests.into_iter())
                 .map(|(path, request)| FrameCandidate {
                     path: path.to_string_lossy().to_string(),
                     at_sec: request.at_sec,
@@ -226,6 +256,9 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
                 detail,
                 frame_engine_for_detail(detail).to_string(),
                 frame_warning_for_detail(detail, media_probe.duration_sec),
+                processing_range,
+                request_plan.pinned_count,
+                request_plan.dropped_cue_count,
             )
         };
         Ok((ctx.out_dir.join("stage5_frames.json"), stage))
@@ -267,6 +300,12 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
             semantic,
             ctx.config.segment.semantic.hard_min_sec,
             ctx.config.segment.semantic.hard_max_sec,
+            &ctx.video_id,
+        );
+        let normalized = apply_focus_to_normalized_chunks(
+            normalized,
+            &transcript,
+            processing_range,
             &ctx.video_id,
         );
         Ok((ctx.out_dir.join("stage8_normalize.json"), normalized))
@@ -402,58 +441,106 @@ async fn transcribe_or_empty(
 }
 
 fn build_frame_requests(
-    duration_sec: f64,
+    range: ProcessingRange,
     scenes: &[SceneChange],
     periodic_interval_sec: f64,
-) -> Vec<FrameRequest> {
-    if duration_sec <= 0.0 {
-        return Vec::new();
+    include_detail_candidates: bool,
+    cue_timestamps: &[f64],
+) -> FrameRequestPlan {
+    if range.duration_sec() <= 0.0 {
+        return FrameRequestPlan {
+            requests: Vec::new(),
+            pinned_count: 0,
+            dropped_cue_count: cue_timestamps.len(),
+        };
     }
 
-    let safe_end = if duration_sec > 0.5 {
-        duration_sec - 0.5
+    let safe_end = if range.end_sec - range.start_sec > 0.5 {
+        range.end_sec - 0.5
     } else {
-        duration_sec
+        range.end_sec
     };
     let mut requests = Vec::new();
-    push_frame_request(&mut requests, 0.0, FrameKind::FirstFrame, safe_end);
-    push_frame_request(
-        &mut requests,
-        (duration_sec / 2.0).min(safe_end),
-        FrameKind::Periodic,
-        safe_end,
-    );
 
-    if periodic_interval_sec > 0.0 {
-        let mut t = periodic_interval_sec;
-        while t < safe_end {
-            push_frame_request(&mut requests, t, FrameKind::Periodic, safe_end);
-            t += periodic_interval_sec;
+    if include_detail_candidates {
+        push_frame_request(
+            &mut requests,
+            range.start_sec,
+            FrameKind::FirstFrame,
+            range.start_sec,
+            safe_end,
+        );
+        push_frame_request(
+            &mut requests,
+            ((range.start_sec + range.end_sec) / 2.0).min(safe_end),
+            FrameKind::Periodic,
+            range.start_sec,
+            safe_end,
+        );
+
+        if periodic_interval_sec > 0.0 {
+            let mut t = range.start_sec + periodic_interval_sec;
+            while t < safe_end {
+                push_frame_request(
+                    &mut requests,
+                    t,
+                    FrameKind::Periodic,
+                    range.start_sec,
+                    safe_end,
+                );
+                t += periodic_interval_sec;
+            }
+        }
+
+        for scene in scenes {
+            if scene.at_sec >= range.start_sec && scene.at_sec <= range.end_sec {
+                push_frame_request(
+                    &mut requests,
+                    scene.at_sec,
+                    FrameKind::SceneChange,
+                    range.start_sec,
+                    safe_end,
+                );
+            }
         }
     }
 
-    for scene in scenes {
-        if scene.at_sec > 0.0 && scene.at_sec < safe_end {
+    let mut dropped_cue_count = 0;
+    for timestamp in cue_timestamps {
+        if *timestamp >= range.start_sec && *timestamp <= range.end_sec {
             push_frame_request(
                 &mut requests,
-                scene.at_sec,
-                FrameKind::SceneChange,
+                *timestamp,
+                FrameKind::TimestampCue,
+                range.start_sec,
                 safe_end,
             );
+        } else {
+            dropped_cue_count += 1;
         }
     }
 
     requests.sort_by(|a, b| a.at_sec.partial_cmp(&b.at_sec).unwrap_or(Ordering::Equal));
-    requests
+    let pinned_count = requests
+        .iter()
+        .filter(|request| request.kind == FrameKind::TimestampCue)
+        .count();
+
+    FrameRequestPlan {
+        requests,
+        pinned_count,
+        dropped_cue_count,
+    }
 }
 
 fn push_frame_request(
     requests: &mut Vec<FrameRequest>,
     at_sec: f64,
     kind: FrameKind,
+    safe_start: f64,
     safe_end: f64,
 ) {
-    let at_sec = at_sec.clamp(0.0, safe_end);
+    let at_sec = at_sec.clamp(safe_start, safe_end);
     if let Some(existing) = requests
         .iter_mut()
         .find(|request| (request.at_sec - at_sec).abs() < 0.25)
@@ -502,6 +589,48 @@ fn frame_warning_for_detail(detail: FrameDetail, duration_sec: f64) -> Option<St
         ),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcessingRange {
+    start_sec: f64,
+    end_sec: f64,
+}
+
+impl ProcessingRange {
+    fn duration_sec(self) -> f64 {
+        (self.end_sec - self.start_sec).max(0.0)
+    }
+}
+
+fn resolve_processing_range(
+    range: Option<TimeRange>,
+    duration_sec: f64,
+) -> Result<ProcessingRange, VidxError> {
+    let start_sec = range.map(|range| range.start_sec).unwrap_or(0.0);
+    let end_sec = range
+        .and_then(|range| range.end_sec)
+        .unwrap_or(duration_sec)
+        .min(duration_sec);
+
+    if start_sec < 0.0 {
+        return Err(VidxError::Config(
+            "--start must be non-negative".to_string(),
+        ));
+    }
+    if duration_sec > 0.0 && start_sec >= duration_sec {
+        return Err(VidxError::Config(format!(
+            "--start {:.1}s is past end of video ({:.1}s)",
+            start_sec, duration_sec
+        )));
+    }
+    if end_sec <= start_sec {
+        return Err(VidxError::Config(
+            "--end must be greater than --start".to_string(),
+        ));
+    }
+
+    Ok(ProcessingRange { start_sec, end_sec })
 }
 
 fn heuristic_semantic_chunks(
@@ -556,6 +685,59 @@ fn transcript_text_for_range(
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn filter_transcript_timeline(
+    timeline: TranscriptTimeline,
+    range: ProcessingRange,
+) -> TranscriptTimeline {
+    TranscriptTimeline {
+        segments: timeline
+            .segments
+            .into_iter()
+            .filter_map(|mut segment| {
+                let start_sec = segment.start_sec.max(range.start_sec);
+                let end_sec = segment.end_sec.min(range.end_sec);
+                if end_sec <= start_sec {
+                    return None;
+                }
+                segment.start_sec = start_sec;
+                segment.end_sec = end_sec;
+                Some(segment)
+            })
+            .collect(),
+    }
+}
+
+fn apply_focus_to_normalized_chunks(
+    chunks: Vec<NormalizedChunk>,
+    transcript: &TranscriptTimeline,
+    range: ProcessingRange,
+    video_id: &str,
+) -> Vec<NormalizedChunk> {
+    let focused = chunks
+        .into_iter()
+        .filter_map(|chunk| {
+            let start_sec = chunk.start_sec.max(range.start_sec);
+            let end_sec = chunk.end_sec.min(range.end_sec);
+            (end_sec > start_sec).then(|| NormalizedChunk {
+                chunk_id: chunk.chunk_id,
+                parent_segment_id: chunk.parent_segment_id,
+                start_sec,
+                end_sec,
+                transcript_text: transcript_text_for_range(transcript, start_sec, end_sec),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    focused
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut chunk)| {
+            chunk.chunk_id = format!("{video_id}_chunk_{idx:04}");
+            chunk
+        })
+        .collect()
 }
 
 fn fallback_annotate(chunk: &NormalizedChunk) -> AnnotatedChunk {
@@ -785,6 +967,9 @@ fn select_frame_candidates(
     detail: FrameDetail,
     engine: String,
     warning: Option<String>,
+    range: ProcessingRange,
+    pinned_count: usize,
+    dropped_cue_count: usize,
 ) -> FrameStageArtifact {
     let candidate_count = candidates.len();
     if candidate_count == 0 || max_frames == Some(0) {
@@ -794,6 +979,10 @@ fn select_frame_candidates(
             selection: FrameSelectionReport {
                 detail,
                 engine,
+                focus_start_sec: range.start_sec,
+                focus_end_sec: range.end_sec,
+                pinned_count,
+                dropped_cue_count,
                 candidate_count,
                 selected_count: 0,
                 deduped_count: candidate_count,
@@ -829,6 +1018,10 @@ fn select_frame_candidates(
         selection: FrameSelectionReport {
             detail,
             engine,
+            focus_start_sec: range.start_sec,
+            focus_end_sec: range.end_sec,
+            pinned_count,
+            dropped_cue_count,
             candidate_count,
             selected_count: selected.len(),
             deduped_count,
@@ -851,6 +1044,17 @@ fn dedupe_frame_candidates(
     let mut last_dhash: Option<u64> = None;
 
     for candidate in candidates {
+        if candidate.kind == FrameKind::TimestampCue {
+            if let Some(thumb) = candidate.luma_thumb.as_ref() {
+                last_luma_thumb = Some(thumb.clone());
+            }
+            if candidate.dhash.is_some() {
+                last_dhash = candidate.dhash;
+            }
+            kept.push(candidate);
+            continue;
+        }
+
         let duplicate_by_delta = candidate
             .luma_thumb
             .as_ref()
@@ -889,7 +1093,31 @@ fn cap_frame_candidates(
         return candidates;
     }
 
-    let keep_indices = even_sample_indices(candidates.len(), max_frames);
+    let pinned_indices = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            (candidate.kind == FrameKind::TimestampCue).then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let remaining_budget = max_frames.saturating_sub(pinned_indices.len());
+    let selectable_indices = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            (candidate.kind != FrameKind::TimestampCue).then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let sampled_selectable = even_sample_indices(selectable_indices.len(), remaining_budget)
+        .into_iter()
+        .map(|index| selectable_indices[index]);
+    let mut keep_indices = pinned_indices
+        .into_iter()
+        .chain(sampled_selectable)
+        .collect::<Vec<_>>();
+    keep_indices.sort_unstable();
+    keep_indices.dedup();
+
     let mut selected = Vec::with_capacity(keep_indices.len());
     for (index, candidate) in candidates.into_iter().enumerate() {
         if keep_indices.contains(&index) {
@@ -1114,23 +1342,74 @@ mod tests {
                 score: 0.0,
             },
         ];
-        let requests = build_frame_requests(60.0, &scenes, 20.0);
+        let plan = build_frame_requests(
+            ProcessingRange {
+                start_sec: 0.0,
+                end_sec: 60.0,
+            },
+            &scenes,
+            20.0,
+            true,
+            &[],
+        );
 
-        assert!(!requests.is_empty());
+        assert!(!plan.requests.is_empty());
         assert!(
-            requests
+            plan.requests
                 .iter()
                 .all(|request| request.at_sec >= 0.0 && request.at_sec <= 60.0)
         );
         assert!(
-            requests
+            plan.requests
                 .iter()
                 .any(|request| request.kind == FrameKind::SceneChange)
         );
         assert!(
-            requests.len() > 5,
+            plan.requests.len() > 5,
             "candidate generation must not apply frame caps"
         );
+    }
+
+    #[test]
+    fn test_build_frame_requests_applies_focus_and_cue_pins() {
+        let scenes = vec![
+            SceneChange {
+                at_sec: 10.0,
+                score: 0.0,
+            },
+            SceneChange {
+                at_sec: 30.0,
+                score: 0.0,
+            },
+        ];
+        let plan = build_frame_requests(
+            ProcessingRange {
+                start_sec: 20.0,
+                end_sec: 40.0,
+            },
+            &scenes,
+            10.0,
+            true,
+            &[15.0, 25.0, 45.0],
+        );
+
+        assert!(
+            plan.requests
+                .iter()
+                .all(|request| request.at_sec >= 20.0 && request.at_sec <= 40.0)
+        );
+        assert!(
+            plan.requests
+                .iter()
+                .any(|request| request.kind == FrameKind::SceneChange && request.at_sec == 30.0)
+        );
+        assert!(
+            plan.requests
+                .iter()
+                .any(|request| request.kind == FrameKind::TimestampCue && request.at_sec == 25.0)
+        );
+        assert_eq!(plan.pinned_count, 1);
+        assert_eq!(plan.dropped_cue_count, 2);
     }
 
     fn frame_candidate(at_sec: f64, luma: Option<Vec<u8>>) -> FrameCandidate {
@@ -1140,6 +1419,13 @@ mod tests {
             kind: FrameKind::SceneChange,
             dhash: None,
             luma_thumb: luma,
+        }
+    }
+
+    fn test_range() -> ProcessingRange {
+        ProcessingRange {
+            start_sec: 0.0,
+            end_sec: 60.0,
         }
     }
 
@@ -1168,6 +1454,9 @@ mod tests {
             FrameDetail::Balanced,
             "periodic_scene".to_string(),
             None,
+            test_range(),
+            0,
+            0,
         );
 
         assert_eq!(artifact.selection.candidate_count, 5);
@@ -1198,6 +1487,9 @@ mod tests {
             FrameDetail::Balanced,
             "periodic_scene".to_string(),
             None,
+            test_range(),
+            0,
+            0,
         );
 
         assert_eq!(artifact.selection.candidate_count, 12);
@@ -1213,6 +1505,83 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0.0, 3.0, 6.0, 8.0, 11.0]
         );
+    }
+
+    #[test]
+    fn test_select_frame_candidates_preserves_timestamp_cues_over_cap() {
+        let mut candidates = (0..8)
+            .map(|idx| frame_candidate(idx as f64, Some(vec![idx as u8; 4])))
+            .collect::<Vec<_>>();
+        candidates[3].kind = FrameKind::TimestampCue;
+        candidates[6].kind = FrameKind::TimestampCue;
+
+        let artifact = select_frame_candidates(
+            candidates,
+            Some(3),
+            0.0,
+            0,
+            FrameDetail::Balanced,
+            "periodic_scene".to_string(),
+            None,
+            ProcessingRange {
+                start_sec: 0.0,
+                end_sec: 8.0,
+            },
+            2,
+            0,
+        );
+
+        let timestamps = artifact
+            .frames
+            .iter()
+            .map(|frame| frame.at_sec)
+            .collect::<Vec<_>>();
+        assert!(timestamps.contains(&3.0));
+        assert!(timestamps.contains(&6.0));
+        assert_eq!(artifact.selection.pinned_count, 2);
+    }
+
+    #[test]
+    fn test_filter_transcript_timeline_clamps_to_focus_range() {
+        let timeline = TranscriptTimeline {
+            segments: vec![
+                TranscriptSegment {
+                    start_sec: 0.0,
+                    end_sec: 10.0,
+                    text: "before".to_string(),
+                    speaker: None,
+                    confidence: None,
+                },
+                TranscriptSegment {
+                    start_sec: 20.0,
+                    end_sec: 30.0,
+                    text: "inside".to_string(),
+                    speaker: None,
+                    confidence: None,
+                },
+                TranscriptSegment {
+                    start_sec: 35.0,
+                    end_sec: 50.0,
+                    text: "overlap".to_string(),
+                    speaker: None,
+                    confidence: None,
+                },
+            ],
+        };
+
+        let filtered = filter_transcript_timeline(
+            timeline,
+            ProcessingRange {
+                start_sec: 25.0,
+                end_sec: 40.0,
+            },
+        );
+
+        assert_eq!(filtered.segments.len(), 2);
+        assert_eq!(filtered.segments[0].start_sec, 25.0);
+        assert_eq!(filtered.segments[0].end_sec, 30.0);
+        assert_eq!(filtered.segments[1].start_sec, 35.0);
+        assert_eq!(filtered.segments[1].end_sec, 40.0);
     }
 
     #[test]
@@ -1286,6 +1655,8 @@ mod tests {
             source_path: PathBuf::from("/tmp/test.mp4"),
             out_dir: PathBuf::from("/tmp/out"),
             config,
+            time_range: None,
+            cue_timestamps: Vec::new(),
             manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
         };
         let annotated = vec![AnnotatedChunk {
@@ -1345,6 +1716,8 @@ mod tests {
             source_path: PathBuf::from("/tmp/test.mp4"),
             out_dir: PathBuf::from("/tmp/out"),
             config,
+            time_range: None,
+            cue_timestamps: Vec::new(),
             manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
         };
 

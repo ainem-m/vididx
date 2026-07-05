@@ -120,6 +120,13 @@ pub struct SceneChange {
     pub score: f64,
 }
 
+/// Optional absolute source-time processing range.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct TimeRange {
+    pub start_sec: f64,
+    pub end_sec: Option<f64>,
+}
+
 /// Media probe information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaProbe {

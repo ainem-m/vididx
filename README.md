@@ -82,7 +82,7 @@ cargo run -p vidx-cli -- estimate ./sample.mp4
 ## サブコマンド
 
 ```text
-vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete]
+vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete] [--start T] [--end T] [--timestamps T1,T2,...]
 vidx inspect <OUT_DIR>
 vidx validate <JSONL>
 vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
@@ -91,6 +91,7 @@ vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
 注意:
 
 - `--from` / `--to` は CLI 引数としては存在しますが、現状の実装では pipeline に未接続です
+- `--start` / `--end` / `--timestamps` の時刻は `SS`, `MM:SS`, `HH:MM:SS` を受け付け、元動画の絶対時刻として扱います
 - 設定ファイルの明示指定オプションはまだありません。`Config::load(None)` により `./vidx.toml` または `~/.config/vidx/config.toml` を自動読込します
 
 ## 出力物
