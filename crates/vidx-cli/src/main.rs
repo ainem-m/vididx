@@ -90,6 +90,43 @@ enum Commands {
         detail: Option<String>,
     },
 
+    /// Agent-oriented local video watch flow that points to report.md
+    Watch {
+        /// Local video path. URLs are intentionally unsupported here.
+        source: String,
+
+        /// Optional question or viewing intent for the report
+        question: Option<String>,
+
+        /// Video ID (default: filename without extension)
+        #[arg(long)]
+        video_id: Option<String>,
+
+        /// Force re-processing even if cached
+        #[arg(long)]
+        force: bool,
+
+        /// Output directory
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Frame detail profile: transcript, efficient, balanced, or complete
+        #[arg(long, value_parser = ["transcript", "efficient", "balanced", "complete"])]
+        detail: Option<String>,
+
+        /// Focus range start (SS, MM:SS, or HH:MM:SS)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// Focus range end (SS, MM:SS, or HH:MM:SS)
+        #[arg(long)]
+        end: Option<String>,
+
+        /// Comma-separated absolute timestamps to pin as visual cue frames
+        #[arg(long)]
+        timestamps: Option<String>,
+    },
+
     /// Check local tool and environment readiness
     Doctor {
         /// Emit machine-readable JSON
@@ -145,6 +182,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Estimate { video, detail } => {
             estimate_command(video, detail).await?;
         }
+        Commands::Watch {
+            source,
+            question,
+            video_id,
+            force,
+            output,
+            detail,
+            start,
+            end,
+            timestamps,
+        } => {
+            watch_command(
+                source, question, video_id, force, output, detail, start, end, timestamps,
+            )
+            .await?;
+        }
         Commands::Doctor { json } => {
             doctor_command(json).await?;
         }
@@ -170,13 +223,7 @@ async fn process_command(
     check_video_exists(&video)?;
 
     // Determine video ID
-    let vid_id = video_id.unwrap_or_else(|| {
-        video
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video")
-            .to_string()
-    });
+    let vid_id = infer_video_id(&video, video_id);
 
     // Determine output directory
     let out_dir = output.unwrap_or_else(|| PathBuf::from(format!("output/{}", vid_id)));
@@ -229,6 +276,61 @@ async fn process_command(
     Ok(())
 }
 
+async fn watch_command(
+    source: String,
+    question: Option<String>,
+    video_id: Option<String>,
+    force: bool,
+    output: Option<PathBuf>,
+    detail: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    timestamps: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if is_url_like(&source) {
+        return Err(format!(
+            "URL input is not supported by vidx watch yet: {source}. Download the video locally and pass the mp4 path."
+        )
+        .into());
+    }
+
+    let video = PathBuf::from(&source);
+    check_video_exists(&video)?;
+    let vid_id = infer_video_id(&video, video_id);
+    let out_dir = output.unwrap_or_else(|| PathBuf::from(format!("output/{}", vid_id)));
+    let why = question.and_then(|value| {
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+
+    process_command(
+        video,
+        Some(vid_id.clone()),
+        None,
+        None,
+        force,
+        Some(out_dir.clone()),
+        detail,
+        start,
+        end,
+        timestamps,
+        why,
+    )
+    .await?;
+
+    println!("Report: {}", out_dir.join("report.md").display());
+    println!(
+        "Markdown: {}",
+        out_dir.join(format!("{vid_id}.md")).display()
+    );
+    println!(
+        "Chunks: {}",
+        out_dir.join(format!("{vid_id}.chunks.jsonl")).display()
+    );
+    println!("Frames: {}", out_dir.join("images").join(&vid_id).display());
+    Ok(())
+}
+
 async fn inspect_command(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let manifest_path = out_dir.join("manifest.json");
     check_file_exists(&manifest_path)?;
@@ -250,6 +352,21 @@ async fn inspect_command(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Err
     }
 
     Ok(())
+}
+
+fn infer_video_id(video: &Path, video_id: Option<String>) -> String {
+    video_id.unwrap_or_else(|| {
+        video
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video")
+            .to_string()
+    })
+}
+
+fn is_url_like(source: &str) -> bool {
+    let source = source.trim().to_ascii_lowercase();
+    source.starts_with("http://") || source.starts_with("https://") || source.contains("://")
 }
 
 async fn validate_command(jsonl: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
@@ -683,6 +800,64 @@ mod tests {
             }
             _ => panic!("Expected Doctor command"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_watch() {
+        let args = vec![
+            "vidx",
+            "watch",
+            "video.mp4",
+            "what happens at 0:30?",
+            "--detail",
+            "balanced",
+            "--start",
+            "0:10",
+            "--end",
+            "0:40",
+            "--timestamps",
+            "0:30",
+            "--video-id",
+            "demo",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Watch {
+                source,
+                question,
+                detail,
+                start,
+                end,
+                timestamps,
+                video_id,
+                ..
+            } => {
+                assert_eq!(source, "video.mp4");
+                assert_eq!(question, Some("what happens at 0:30?".to_string()));
+                assert_eq!(detail, Some("balanced".to_string()));
+                assert_eq!(start, Some("0:10".to_string()));
+                assert_eq!(end, Some("0:40".to_string()));
+                assert_eq!(timestamps, Some("0:30".to_string()));
+                assert_eq!(video_id, Some("demo".to_string()));
+            }
+            _ => panic!("Expected Watch command"),
+        }
+    }
+
+    #[test]
+    fn test_watch_url_guard_and_video_id_inference() {
+        assert!(is_url_like("https://example.com/video.mp4"));
+        assert!(is_url_like("s3://bucket/video.mp4"));
+        assert!(!is_url_like("local/video.mp4"));
+        assert_eq!(
+            infer_video_id(Path::new("/tmp/my-video.mp4"), None),
+            "my-video"
+        );
+        assert_eq!(
+            infer_video_id(Path::new("/tmp/my-video.mp4"), Some("custom".to_string())),
+            "custom"
+        );
     }
 
     #[test]

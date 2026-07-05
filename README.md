@@ -19,7 +19,7 @@ ASR・シーン変化検出・粗分割・意味分割・正規化・出力生�
 このリポジトリは公開可能な形に整理中ですが、現時点ではまだフル機能版ではありません。
 
 - 実装済み: `vidx-core`, `vidx-media`, `vidx-asr`, `vidx-output`, `vidx-segment` の主要機能
-- 実装済み: `vidx-cli` の基本サブコマンド (`process`, `inspect`, `validate`, `estimate`, `doctor`)
+- 実装済み: `vidx-cli` の基本サブコマンド (`process`, `watch`, `inspect`, `validate`, `estimate`, `doctor`)
 - 部分実装: pipeline runner、semantic chunking の LLM 統合、注釈生成
 - 未完了: OCR / VLM の本統合、CLI の pre-flight check、`--from/--to` の段階実行
 
@@ -83,6 +83,7 @@ cargo run -p vidx-cli -- estimate ./sample.mp4
 
 ```text
 vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete] [--start T] [--end T] [--timestamps T1,T2,...] [--why TEXT]
+vidx watch <VIDEO> [QUESTION] [--video-id ID] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete] [--start T] [--end T] [--timestamps T1,T2,...]
 vidx inspect <OUT_DIR>
 vidx validate <JSONL>
 vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
@@ -92,6 +93,7 @@ vidx doctor [--json]
 注意:
 
 - `--from` / `--to` は CLI 引数としては存在しますが、現状の実装では pipeline に未接続です
+- `watch` は local file 専用の agent 向け wrapper で、URL 入力は明示的に unsupported として扱います
 - `--start` / `--end` / `--timestamps` の時刻は `SS`, `MM:SS`, `HH:MM:SS` を受け付け、元動画の絶対時刻として扱います
 - `--why` は動画を見る目的を `report.md` と各チャンクの `processing_meta.viewing_intent` に残します
 - `doctor --json` は tool/env readiness を機械可読 JSON で出力します
@@ -124,6 +126,8 @@ JSONL の各行はチャンク単位のレコードで、少なくとも以下�
 ## 設計メモ
 
 動画を agent / LLM に読ませる既存ツールから参考にする点は [Reference Notes: Video Agent Tools](docs/reference-video-agent-tools.md) に整理しています。
+
+Agent 用の操作手順は [skills/vidx-watch/SKILL.md](skills/vidx-watch/SKILL.md) にあります。
 
 ## 設定
 
