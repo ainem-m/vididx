@@ -114,6 +114,10 @@ JSONL の各行はチャンク単位のレコードで、少なくとも以下�
 - `image_refs`
 - `processing_meta`
 
+## 設計メモ
+
+動画を agent / LLM に読ませる既存ツールから参考にする点は [Reference Notes: Video Agent Tools](docs/reference-video-agent-tools.md) に整理しています。
+
 ## 設定
 
 設定は TOML で上書きできます。現在は以下の探索順です。
