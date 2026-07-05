@@ -10,7 +10,7 @@ ASR・シーン変化検出・粗分割・意味分割・正規化・出力生�
 - チャンクごとの Markdown サマリを生成
 - `ffprobe` によるメディア解析
 - `ffmpeg` による音声抽出、無音検出、シーン変化検出、フレーム抽出
-- `whisper.cpp` アダプタ経由の文字起こし
+- sidecar / embedded subtitle 優先、`whisper.cpp` アダプタ fallback の文字起こし
 - 粗分割、意味分割、長さ正規化
 - manifest ベースのステージ記録
 
@@ -116,6 +116,8 @@ JSONL の各行はチャンク単位のレコードで、少なくとも以下�
 - `embedding_text`
 - `image_refs`
 - `processing_meta`
+
+`processing_meta` には `viewing_intent` に加えて、`transcript_source` と `transcript_unavailable_reason` が含まれます。文字起こしは sidecar `.srt` / `.vtt`、embedded subtitle、ASR の順に試行され、失敗や no-audio は `report.md` と stage artifact に明示されます。
 
 ## 設計メモ
 

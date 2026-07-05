@@ -5,14 +5,17 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::stage::JobContext;
-use vidx_asr::{AsrAdapter, WhisperCppAdapter};
+use vidx_asr::{AsrAdapter, WhisperCppAdapter, load_sidecar_transcript, parse_vtt};
 use vidx_core::{
     AnnotatedChunk, Chunk, ContentType, FrameDetail, FrameKind, ImageRef, ModalityFlags,
     NormalizedChunk, ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TimeRange,
     TranscriptTimeline, VidxError,
 };
 use vidx_llm::AnthropicClient;
-use vidx_media::{detect_scene_changes, detect_silence, extract_audio, extract_frames, probe};
+use vidx_media::{
+    detect_scene_changes, detect_silence, extract_audio, extract_embedded_subtitle, extract_frames,
+    probe,
+};
 use vidx_output::{OutputIndex, write_index, write_markdown};
 use vidx_segment::{annotate_chunk, coarse_segment, normalize};
 use vidx_vision::{
@@ -49,6 +52,16 @@ struct FrameArtifact {
 struct FrameStageArtifact {
     frames: Vec<FrameArtifact>,
     selection: FrameSelectionReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TranscriptStageArtifact {
+    timeline: TranscriptTimeline,
+    source: String,
+    source_path: Option<String>,
+    unavailable_reason: Option<String>,
+    degraded: bool,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,12 +146,13 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     .await?;
     let _ = stage1_payload;
 
-    let transcript = run_stage(&ctx, STAGES[2], &input_hash, async {
-        let timeline = transcribe_or_empty(&ctx, &audio_path, media_probe.has_audio).await;
-        let timeline = filter_transcript_timeline(timeline, processing_range);
-        Ok((ctx.out_dir.join("stage2_asr.json"), timeline))
+    let transcript_stage = run_stage(&ctx, STAGES[2], &input_hash, async {
+        let mut artifact = resolve_transcript_stage(&ctx, &audio_path, media_probe.has_audio).await;
+        artifact.timeline = filter_transcript_timeline(artifact.timeline, processing_range);
+        Ok((ctx.out_dir.join("stage2_asr.json"), artifact))
     })
     .await?;
+    let transcript = transcript_stage.timeline.clone();
 
     let silence = run_stage(&ctx, STAGES[3], &input_hash, async {
         let intervals = if media_probe.has_audio {
@@ -341,7 +355,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         &source_hash,
         &annotated,
         &frame_artifacts,
-        media_probe.has_audio,
+        &transcript_stage,
     );
     write_chunks_jsonl(
         &chunks,
@@ -361,6 +375,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         processing_range,
         &frame_stage.selection,
         &frame_artifacts,
+        &transcript_stage,
         &transcript,
         &annotated,
     )?;
@@ -426,13 +441,83 @@ where
     }
 }
 
-async fn transcribe_or_empty(
+async fn resolve_transcript_stage(
     ctx: &JobContext,
     audio_path: &Path,
     has_audio: bool,
-) -> TranscriptTimeline {
-    if !has_audio || !audio_path.exists() {
-        return TranscriptTimeline { segments: vec![] };
+) -> TranscriptStageArtifact {
+    let mut warnings = Vec::new();
+
+    match load_sidecar_transcript(&ctx.source_path) {
+        Ok(Some(sidecar)) if !sidecar.timeline.segments.is_empty() => {
+            return TranscriptStageArtifact {
+                timeline: sidecar.timeline,
+                source: format!("sidecar_{}", sidecar.format),
+                source_path: Some(sidecar.path.to_string_lossy().to_string()),
+                unavailable_reason: None,
+                degraded: false,
+                warnings,
+            };
+        }
+        Ok(Some(sidecar)) => warnings.push(format!(
+            "sidecar_{} contained no transcript cues: {}",
+            sidecar.format,
+            sidecar.path.display()
+        )),
+        Ok(None) => {}
+        Err(err) => warnings.push(format!("sidecar subtitle parse/read failed: {err}")),
+    }
+
+    let embedded_path = ctx.out_dir.join("transcript_embedded.vtt");
+    match extract_embedded_subtitle(
+        &ctx.config.media.ffmpeg_path,
+        &ctx.source_path,
+        &embedded_path,
+    )
+    .await
+    {
+        Ok(()) => match std::fs::read_to_string(&embedded_path)
+            .map_err(VidxError::from)
+            .and_then(|body| parse_vtt(&body))
+        {
+            Ok(timeline) if !timeline.segments.is_empty() => {
+                return TranscriptStageArtifact {
+                    timeline,
+                    source: "embedded_vtt".to_string(),
+                    source_path: Some(embedded_path.to_string_lossy().to_string()),
+                    unavailable_reason: None,
+                    degraded: false,
+                    warnings,
+                };
+            }
+            Ok(_) => {
+                warnings.push("embedded subtitle stream contained no transcript cues".to_string())
+            }
+            Err(err) => warnings.push(format!("embedded subtitle parse/read failed: {err}")),
+        },
+        Err(err) => warnings.push(format!("embedded subtitle unavailable: {err}")),
+    }
+
+    if !has_audio {
+        return TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: "none".to_string(),
+            source_path: None,
+            unavailable_reason: Some("no_audio".to_string()),
+            degraded: true,
+            warnings,
+        };
+    }
+
+    if !audio_path.exists() {
+        return TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: "none".to_string(),
+            source_path: None,
+            unavailable_reason: Some("audio_extract_missing".to_string()),
+            degraded: true,
+            warnings,
+        };
     }
 
     let adapter = WhisperCppAdapter::new(
@@ -443,11 +528,38 @@ async fn transcribe_or_empty(
     );
 
     match adapter.transcribe(audio_path).await {
-        Ok(timeline) => timeline,
-        Err(err) => {
-            eprintln!("! ASR fallback to empty transcript: {}", err);
-            TranscriptTimeline { segments: vec![] }
-        }
+        Ok(timeline) if !timeline.segments.is_empty() => TranscriptStageArtifact {
+            timeline,
+            source: "asr_whisper_cpp".to_string(),
+            source_path: Some(audio_path.to_string_lossy().to_string()),
+            unavailable_reason: None,
+            degraded: false,
+            warnings,
+        },
+        Ok(timeline) => TranscriptStageArtifact {
+            timeline,
+            source: "asr_whisper_cpp".to_string(),
+            source_path: Some(audio_path.to_string_lossy().to_string()),
+            unavailable_reason: Some("asr_returned_empty_transcript".to_string()),
+            degraded: true,
+            warnings,
+        },
+        Err(VidxError::ToolNotFound(message)) => TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: "none".to_string(),
+            source_path: None,
+            unavailable_reason: Some(format!("asr_tool_missing: {message}")),
+            degraded: true,
+            warnings,
+        },
+        Err(err) => TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: "none".to_string(),
+            source_path: None,
+            unavailable_reason: Some(format!("asr_failed: {err}")),
+            degraded: true,
+            warnings,
+        },
     }
 }
 
@@ -842,7 +954,7 @@ fn build_chunks(
     source_hash: &str,
     annotated: &[AnnotatedChunk],
     frame_artifacts: &[FrameArtifact],
-    has_audio: bool,
+    transcript_stage: &TranscriptStageArtifact,
 ) -> Vec<Chunk> {
     annotated
         .iter()
@@ -898,7 +1010,7 @@ fn build_chunks(
                     start_sec: chunk.start_sec,
                 },
                 modality_flags: ModalityFlags {
-                    has_speech: has_audio && !chunk.transcript_text.trim().is_empty(),
+                    has_speech: !chunk.transcript_text.trim().is_empty(),
                     has_ocr,
                     has_visual,
                 },
@@ -907,6 +1019,8 @@ fn build_chunks(
                         "coarse+time-based semantic segmentation".to_string(),
                     ),
                     viewing_intent: ctx.viewing_intent.clone(),
+                    transcript_source: Some(transcript_stage.source.clone()),
+                    transcript_unavailable_reason: transcript_stage.unavailable_reason.clone(),
                     asr_adapter: ctx.config.asr.adapter.clone(),
                     vlm_adapter: ctx.config.vision.caption.adapter.clone(),
                     generated_at: Utc::now(),
@@ -1175,6 +1289,7 @@ fn write_agent_report(
     range: ProcessingRange,
     selection: &FrameSelectionReport,
     frames: &[FrameArtifact],
+    transcript_stage: &TranscriptStageArtifact,
     transcript: &TranscriptTimeline,
     chunks: &[AnnotatedChunk],
 ) -> Result<(), VidxError> {
@@ -1184,6 +1299,7 @@ fn write_agent_report(
         range,
         selection,
         frames,
+        transcript_stage,
         transcript,
         chunks,
     );
@@ -1197,6 +1313,7 @@ fn render_agent_report(
     range: ProcessingRange,
     selection: &FrameSelectionReport,
     frames: &[FrameArtifact],
+    transcript_stage: &TranscriptStageArtifact,
     transcript: &TranscriptTimeline,
     chunks: &[AnnotatedChunk],
 ) -> String {
@@ -1233,8 +1350,24 @@ fn render_agent_report(
             }
         ),
         format!("- Transcript segments: {}", transcript.segments.len()),
+        format!("- Transcript source: {}", transcript_stage.source),
         format!("- Chunks: {}", chunks.len()),
     ];
+
+    if let Some(path) = transcript_stage.source_path.as_deref() {
+        lines.push(format!("- Transcript source path: `{path}`"));
+    }
+    if let Some(reason) = transcript_stage.unavailable_reason.as_deref() {
+        lines.push(format!("- Transcript unavailable reason: {reason}"));
+    }
+    if transcript_stage.degraded {
+        lines.push("- Transcript path: degraded".to_string());
+        for warning in &transcript_stage.warnings {
+            lines.push(format!("- Transcript warning: {warning}"));
+        }
+    } else {
+        lines.push("- Transcript path: primary".to_string());
+    }
 
     if let Some(intent) = ctx
         .viewing_intent
@@ -1479,6 +1612,37 @@ mod tests {
     use crate::Manifest;
     use vidx_core::Config;
     use vidx_core::TranscriptSegment;
+
+    fn empty_transcript_stage(source: &str) -> TranscriptStageArtifact {
+        TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: source.to_string(),
+            source_path: None,
+            unavailable_reason: None,
+            degraded: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn test_job_context(source_path: PathBuf, out_dir: PathBuf, mut config: Config) -> JobContext {
+        config.media.ffmpeg_path = "nonexistent_ffmpeg".to_string();
+        let manifest = Manifest::new(
+            "test_video",
+            &source_path.to_string_lossy(),
+            "sha256:src",
+            "sha256:cfg",
+        );
+        JobContext {
+            video_id: "test_video".to_string(),
+            source_path,
+            out_dir,
+            config,
+            time_range: None,
+            cue_timestamps: Vec::new(),
+            viewing_intent: None,
+            manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
+        }
+    }
 
     #[test]
     fn test_build_frame_requests_bounds_without_cap() {
@@ -1745,6 +1909,110 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_resolve_transcript_stage_prefers_sidecar_without_asr() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let video_path = temp_dir.path().join("sample.mp4");
+        let sidecar_path = temp_dir.path().join("sample.srt");
+        let audio_path = temp_dir.path().join("missing.wav");
+        std::fs::write(&video_path, b"video").unwrap();
+        std::fs::write(
+            &sidecar_path,
+            "1\n00:00:01,000 --> 00:00:02,000\nfrom sidecar\n",
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.asr.whisper_cpp.binary_path = "nonexistent_whisper".to_string();
+        let ctx = test_job_context(video_path, temp_dir.path().to_path_buf(), config);
+
+        let artifact = resolve_transcript_stage(&ctx, &audio_path, true).await;
+
+        assert_eq!(artifact.source, "sidecar_srt");
+        assert_eq!(
+            artifact.source_path.as_deref(),
+            Some(sidecar_path.to_str().unwrap())
+        );
+        assert_eq!(artifact.unavailable_reason, None);
+        assert!(!artifact.degraded);
+        assert_eq!(artifact.timeline.segments[0].text, "from sidecar");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_transcript_stage_reports_no_audio() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let video_path = temp_dir.path().join("sample.mp4");
+        let audio_path = temp_dir.path().join("missing.wav");
+        std::fs::write(&video_path, b"video").unwrap();
+        let ctx = test_job_context(video_path, temp_dir.path().to_path_buf(), Config::default());
+
+        let artifact = resolve_transcript_stage(&ctx, &audio_path, false).await;
+
+        assert_eq!(artifact.source, "none");
+        assert_eq!(artifact.unavailable_reason.as_deref(), Some("no_audio"));
+        assert!(artifact.degraded);
+        assert!(artifact.timeline.segments.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_transcript_stage_reports_asr_tool_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let video_path = temp_dir.path().join("sample.mp4");
+        let audio_path = temp_dir.path().join("audio.wav");
+        std::fs::write(&video_path, b"video").unwrap();
+        std::fs::write(&audio_path, b"audio").unwrap();
+        let mut config = Config::default();
+        config.asr.whisper_cpp.binary_path = "nonexistent_whisper".to_string();
+        let ctx = test_job_context(video_path, temp_dir.path().to_path_buf(), config);
+
+        let artifact = resolve_transcript_stage(&ctx, &audio_path, true).await;
+
+        assert_eq!(artifact.source, "none");
+        assert!(
+            artifact
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("asr_tool_missing:"))
+        );
+        assert!(artifact.degraded);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_resolve_transcript_stage_reports_asr_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let video_path = temp_dir.path().join("sample.mp4");
+        let audio_path = temp_dir.path().join("audio.wav");
+        let script_path = temp_dir.path().join("fake-whisper");
+        std::fs::write(&video_path, b"video").unwrap();
+        std::fs::write(&audio_path, b"audio").unwrap();
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\necho boom >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).unwrap();
+
+        let mut config = Config::default();
+        config.asr.whisper_cpp.binary_path = script_path.to_string_lossy().to_string();
+        let ctx = test_job_context(video_path, temp_dir.path().to_path_buf(), config);
+
+        let artifact = resolve_transcript_stage(&ctx, &audio_path, true).await;
+
+        assert_eq!(artifact.source, "none");
+        assert!(
+            artifact
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("asr_failed:"))
+        );
+        assert!(artifact.degraded);
+    }
+
     #[test]
     fn test_heuristic_semantic_chunks_cover_interval() {
         let timeline = TranscriptTimeline {
@@ -1845,7 +2113,7 @@ mod tests {
             "sha256:src",
             &annotated,
             &frames,
-            true,
+            &empty_transcript_stage("sidecar_srt"),
         );
 
         assert_eq!(chunks.len(), 1);
@@ -1856,6 +2124,10 @@ mod tests {
         assert!(chunks[0].embedding_text.contains("Save Project"));
         assert!(chunks[0].embedding_text.contains("Settings dialog"));
         assert_eq!(chunks[0].processing_meta.viewing_intent, None);
+        assert_eq!(
+            chunks[0].processing_meta.transcript_source.as_deref(),
+            Some("sidecar_srt")
+        );
     }
 
     #[test]
@@ -1918,6 +2190,14 @@ mod tests {
                 confidence: None,
             }],
         };
+        let transcript_stage = TranscriptStageArtifact {
+            timeline: transcript.clone(),
+            source: "sidecar_srt".to_string(),
+            source_path: Some("/tmp/test.srt".to_string()),
+            unavailable_reason: None,
+            degraded: false,
+            warnings: Vec::new(),
+        };
         let chunks = vec![AnnotatedChunk {
             chunk_id: "test_video_chunk_0000".to_string(),
             parent_segment_id: "test_video_seg_0000".to_string(),
@@ -1938,6 +2218,7 @@ mod tests {
             },
             &selection,
             &frames,
+            &transcript_stage,
             &transcript,
             &chunks,
         );
@@ -1947,6 +2228,9 @@ mod tests {
         assert!(report.contains("- Frames: 2 selected from 5 candidates (2 deduped, 1 capped)"));
         assert!(report.contains("- Cue frames: 1 pinned, 0 dropped outside range"));
         assert!(report.contains("- Processing path: degraded"));
+        assert!(report.contains("- Transcript source: sidecar_srt"));
+        assert!(report.contains("- Transcript source path: `/tmp/test.srt`"));
+        assert!(report.contains("- Transcript path: primary"));
         assert!(report.contains("- Warning: keyframe extraction is not implemented yet"));
         assert!(report.contains("`images/test_video/frame_0001.jpg`"));
         assert!(report.contains("reason=timestamp-cue"));
@@ -1954,6 +2238,69 @@ mod tests {
         assert!(
             report.contains("test_video_chunk_0000 (00:00:10.000 -> 00:00:40.000): Settings flow")
         );
+    }
+
+    #[test]
+    fn test_render_agent_report_includes_transcript_unavailable_reason() {
+        let config = Config::default();
+        let manifest = Manifest::new("test_video", "/tmp/test.mp4", "sha256:src", "sha256:cfg");
+        let ctx = JobContext {
+            video_id: "test_video".to_string(),
+            source_path: PathBuf::from("/tmp/test.mp4"),
+            out_dir: PathBuf::from("/tmp/out"),
+            config,
+            time_range: None,
+            cue_timestamps: Vec::new(),
+            viewing_intent: None,
+            manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
+        };
+        let selection = FrameSelectionReport {
+            detail: FrameDetail::Transcript,
+            engine: "transcript_only".to_string(),
+            focus_start_sec: 0.0,
+            focus_end_sec: 10.0,
+            pinned_count: 0,
+            dropped_cue_count: 0,
+            candidate_count: 0,
+            selected_count: 0,
+            deduped_count: 0,
+            capped_count: 0,
+            max_frames: Some(0),
+            dedup_method: "none".to_string(),
+            fallback: false,
+            warning: None,
+        };
+        let transcript_stage = TranscriptStageArtifact {
+            timeline: TranscriptTimeline { segments: vec![] },
+            source: "none".to_string(),
+            source_path: None,
+            unavailable_reason: Some("asr_tool_missing: whisper-cli not found".to_string()),
+            degraded: true,
+            warnings: vec!["embedded subtitle unavailable".to_string()],
+        };
+
+        let report = render_agent_report(
+            &ctx,
+            10.0,
+            ProcessingRange {
+                start_sec: 0.0,
+                end_sec: 10.0,
+            },
+            &selection,
+            &[],
+            &transcript_stage,
+            &TranscriptTimeline { segments: vec![] },
+            &[],
+        );
+
+        assert!(report.contains("- Transcript source: none"));
+        assert!(
+            report.contains(
+                "- Transcript unavailable reason: asr_tool_missing: whisper-cli not found"
+            )
+        );
+        assert!(report.contains("- Transcript path: degraded"));
+        assert!(report.contains("- Transcript warning: embedded subtitle unavailable"));
     }
 
     #[test]

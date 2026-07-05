@@ -57,6 +57,10 @@ pub struct ProcessingMeta {
     pub segmentation_rationale: Option<String>,
     #[serde(default)]
     pub viewing_intent: Option<String>,
+    #[serde(default)]
+    pub transcript_source: Option<String>,
+    #[serde(default)]
+    pub transcript_unavailable_reason: Option<String>,
     pub asr_adapter: String,
     pub vlm_adapter: String,
     pub generated_at: DateTime<Utc>,
@@ -239,6 +243,8 @@ mod tests {
             processing_meta: ProcessingMeta {
                 segmentation_rationale: Some("test".to_string()),
                 viewing_intent: None,
+                transcript_source: None,
+                transcript_unavailable_reason: None,
                 asr_adapter: "whisper_cpp".to_string(),
                 vlm_adapter: "claude".to_string(),
                 generated_at: Utc::now(),
