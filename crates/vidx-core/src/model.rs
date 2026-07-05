@@ -20,6 +20,10 @@ pub enum ContentType {
 pub enum FrameKind {
     Periodic,
     SceneChange,
+    FirstFrame,
+    Keyframe,
+    Uniform,
+    TimestampCue,
 }
 
 /// Flags indicating presence of different modalities in a chunk.
@@ -259,6 +263,10 @@ mod tests {
         let fk2 = FrameKind::Periodic;
         let json2 = serde_json::to_string(&fk2).unwrap();
         assert_eq!(json2, "\"periodic\"");
+
+        let fk3 = FrameKind::TimestampCue;
+        let json3 = serde_json::to_string(&fk3).unwrap();
+        assert_eq!(json3, "\"timestamp_cue\"");
     }
 
     #[test]

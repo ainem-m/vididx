@@ -16,8 +16,10 @@ use vidx_output::{OutputIndex, write_index, write_markdown};
 use vidx_segment::{annotate_chunk, coarse_segment, normalize};
 use vidx_vision::{
     ClaudeVlmAdapter, OcrAdapter, TesseractAdapter, VlmCaptionAdapter, dhash_from_path,
-    hamming_distance,
+    hamming_distance, luma_thumb_from_path, mean_abs_delta,
 };
+
+const FRAME_DELTA_DEDUP_THRESHOLD: f64 = 2.0;
 
 const STAGES: &[&str] = &[
     "stage0_probe",
@@ -42,12 +44,37 @@ struct FrameArtifact {
     visual_caption: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct FrameStageArtifact {
+    frames: Vec<FrameArtifact>,
+    selection: FrameSelectionReport,
+}
+
+#[derive(Debug, Serialize)]
+struct FrameSelectionReport {
+    candidate_count: usize,
+    selected_count: usize,
+    deduped_count: usize,
+    capped_count: usize,
+    max_frames: usize,
+    dedup_method: String,
+    fallback: bool,
+    warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FrameRequest {
+    at_sec: f64,
+    kind: FrameKind,
+}
+
 #[derive(Debug)]
 struct FrameCandidate {
     path: String,
     at_sec: f64,
     kind: FrameKind,
     dhash: Option<u64>,
+    luma_thumb: Option<Vec<u8>>,
 }
 
 /// Run a pipeline for processing a video.
@@ -119,15 +146,18 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     })
     .await?;
 
-    let frame_artifacts = run_stage(&ctx, STAGES[5], &input_hash, async {
-        let frames = if media_probe.has_video {
-            let stamps = select_frame_timestamps(
+    let frame_stage = run_stage(&ctx, STAGES[5], &input_hash, async {
+        let stage = if media_probe.has_video {
+            let requests = build_frame_requests(
                 media_probe.duration_sec,
                 &scenes,
                 ctx.config.frames.periodic_interval_sec,
-                ctx.config.frames.max_analyzed_per_chunk.max(8),
             );
             let out_dir = ctx.out_dir.join("images").join(&ctx.video_id);
+            let stamps = requests
+                .iter()
+                .map(|request| request.at_sec)
+                .collect::<Vec<_>>();
             let paths = extract_frames(
                 &ctx.config.media.ffmpeg_path,
                 &ctx.source_path,
@@ -138,20 +168,38 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
             .await?;
             let candidates = paths
                 .into_iter()
-                .zip(stamps.into_iter())
-                .map(|(path, at_sec)| FrameCandidate {
+                .zip(requests.into_iter())
+                .map(|(path, request)| FrameCandidate {
                     path: path.to_string_lossy().to_string(),
-                    at_sec,
-                    kind: nearest_frame_kind(at_sec, &scenes),
+                    at_sec: request.at_sec,
+                    kind: request.kind,
                     dhash: dhash_from_path(&path).ok(),
+                    luma_thumb: luma_thumb_from_path(&path).ok(),
                 })
                 .collect::<Vec<_>>();
 
-            dedupe_frame_candidates(candidates, ctx.config.frames.dhash_distance_threshold)
+            select_frame_candidates(
+                candidates,
+                ctx.config.frames.max_analyzed_per_chunk.max(8),
+                FRAME_DELTA_DEDUP_THRESHOLD,
+                ctx.config.frames.dhash_distance_threshold,
+            )
         } else {
-            Vec::new()
+            FrameStageArtifact {
+                frames: Vec::new(),
+                selection: FrameSelectionReport {
+                    candidate_count: 0,
+                    selected_count: 0,
+                    deduped_count: 0,
+                    capped_count: 0,
+                    max_frames: 0,
+                    dedup_method: "none".to_string(),
+                    fallback: true,
+                    warning: Some("video stream not available".to_string()),
+                },
+            }
         };
-        Ok((ctx.out_dir.join("stage5_frames.json"), frames))
+        Ok((ctx.out_dir.join("stage5_frames.json"), stage))
     })
     .await?;
 
@@ -196,7 +244,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     })
     .await?;
 
-    let frame_artifacts = enrich_frame_artifacts(&ctx, frame_artifacts, &normalized).await;
+    let frame_artifacts = enrich_frame_artifacts(&ctx, frame_stage.frames, &normalized).await;
 
     let annotated = run_stage(&ctx, STAGES[9], &input_hash, async {
         let llm_client = anthropic_client_from_env(&ctx);
@@ -324,13 +372,12 @@ async fn transcribe_or_empty(
     }
 }
 
-fn select_frame_timestamps(
+fn build_frame_requests(
     duration_sec: f64,
     scenes: &[SceneChange],
     periodic_interval_sec: f64,
-    max_frames: usize,
-) -> Vec<f64> {
-    if duration_sec <= 0.0 || max_frames == 0 {
+) -> Vec<FrameRequest> {
+    if duration_sec <= 0.0 {
         return Vec::new();
     }
 
@@ -339,52 +386,66 @@ fn select_frame_timestamps(
     } else {
         duration_sec
     };
-    let mut stamps = vec![0.0, (duration_sec / 2.0).min(safe_end)];
+    let mut requests = Vec::new();
+    push_frame_request(&mut requests, 0.0, FrameKind::FirstFrame, safe_end);
+    push_frame_request(
+        &mut requests,
+        (duration_sec / 2.0).min(safe_end),
+        FrameKind::Periodic,
+        safe_end,
+    );
 
     if periodic_interval_sec > 0.0 {
         let mut t = periodic_interval_sec;
         while t < safe_end {
-            stamps.push(t);
+            push_frame_request(&mut requests, t, FrameKind::Periodic, safe_end);
             t += periodic_interval_sec;
         }
     }
 
     for scene in scenes {
         if scene.at_sec > 0.0 && scene.at_sec < safe_end {
-            stamps.push(scene.at_sec);
+            push_frame_request(
+                &mut requests,
+                scene.at_sec,
+                FrameKind::SceneChange,
+                safe_end,
+            );
         }
     }
 
-    for stamp in &mut stamps {
-        *stamp = stamp.clamp(0.0, safe_end);
-    }
-
-    stamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    stamps.dedup_by(|a, b| (*a - *b).abs() < 0.25);
-
-    if stamps.len() > max_frames {
-        let last = stamps.len() - 1;
-        let mut reduced = Vec::with_capacity(max_frames);
-        for idx in 0..max_frames {
-            let pos = idx as f64 * last as f64 / (max_frames.saturating_sub(1).max(1)) as f64;
-            reduced.push(stamps[pos.round() as usize]);
-        }
-        reduced.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        reduced.dedup_by(|a, b| (*a - *b).abs() < 0.25);
-        return reduced;
-    }
-
-    stamps
+    requests.sort_by(|a, b| a.at_sec.partial_cmp(&b.at_sec).unwrap_or(Ordering::Equal));
+    requests
 }
 
-fn nearest_frame_kind(at_sec: f64, scenes: &[SceneChange]) -> FrameKind {
-    if scenes
-        .iter()
-        .any(|scene| (scene.at_sec - at_sec).abs() < 0.25)
+fn push_frame_request(
+    requests: &mut Vec<FrameRequest>,
+    at_sec: f64,
+    kind: FrameKind,
+    safe_end: f64,
+) {
+    let at_sec = at_sec.clamp(0.0, safe_end);
+    if let Some(existing) = requests
+        .iter_mut()
+        .find(|request| (request.at_sec - at_sec).abs() < 0.25)
     {
-        FrameKind::SceneChange
-    } else {
-        FrameKind::Periodic
+        if frame_kind_priority(&kind) > frame_kind_priority(&existing.kind) {
+            existing.kind = kind;
+            existing.at_sec = at_sec;
+        }
+        return;
+    }
+
+    requests.push(FrameRequest { at_sec, kind });
+}
+
+fn frame_kind_priority(kind: &FrameKind) -> u8 {
+    match kind {
+        FrameKind::TimestampCue => 5,
+        FrameKind::SceneChange => 4,
+        FrameKind::Keyframe => 3,
+        FrameKind::FirstFrame => 2,
+        FrameKind::Periodic | FrameKind::Uniform => 1,
     }
 }
 
@@ -661,39 +722,143 @@ fn collect_chunk_visual_data(
     (ocr_text, visual_caption)
 }
 
-fn dedupe_frame_candidates(
+fn select_frame_candidates(
     candidates: Vec<FrameCandidate>,
+    max_frames: usize,
+    delta_threshold: f64,
     distance_threshold: usize,
-) -> Vec<FrameArtifact> {
-    let mut selected_hashes = Vec::new();
-    let mut selected = Vec::new();
+) -> FrameStageArtifact {
+    let candidate_count = candidates.len();
+    if candidate_count == 0 || max_frames == 0 {
+        delete_candidate_files(&candidates);
+        return FrameStageArtifact {
+            frames: Vec::new(),
+            selection: FrameSelectionReport {
+                candidate_count,
+                selected_count: 0,
+                deduped_count: candidate_count,
+                capped_count: 0,
+                max_frames,
+                dedup_method: "luma_delta_or_dhash".to_string(),
+                fallback: false,
+                warning: None,
+            },
+        };
+    }
 
-    for candidate in candidates {
-        let is_duplicate = candidate.dhash.is_some_and(|hash| {
-            selected_hashes
-                .iter()
-                .any(|seen| hamming_distance(hash, *seen) <= distance_threshold)
-        });
-
-        if is_duplicate {
-            continue;
-        }
-
-        if let Some(hash) = candidate.dhash {
-            selected_hashes.push(hash);
-        }
-
-        selected.push(FrameArtifact {
-            path: candidate.path,
+    let deduped = dedupe_frame_candidates(candidates, delta_threshold, distance_threshold);
+    let deduped_count = candidate_count.saturating_sub(deduped.len());
+    let selected = cap_frame_candidates(deduped, max_frames);
+    let capped_count = candidate_count
+        .saturating_sub(deduped_count)
+        .saturating_sub(selected.len());
+    let frames = selected
+        .iter()
+        .map(|candidate| FrameArtifact {
+            path: candidate.path.clone(),
             at_sec: candidate.at_sec,
-            kind: candidate.kind,
+            kind: candidate.kind.clone(),
             analyzed: true,
             ocr_text: None,
             visual_caption: None,
-        });
+        })
+        .collect::<Vec<_>>();
+
+    FrameStageArtifact {
+        frames,
+        selection: FrameSelectionReport {
+            candidate_count,
+            selected_count: selected.len(),
+            deduped_count,
+            capped_count,
+            max_frames,
+            dedup_method: "luma_delta_or_dhash".to_string(),
+            fallback: false,
+            warning: None,
+        },
+    }
+}
+
+fn dedupe_frame_candidates(
+    candidates: Vec<FrameCandidate>,
+    delta_threshold: f64,
+    distance_threshold: usize,
+) -> Vec<FrameCandidate> {
+    let mut kept = Vec::new();
+    let mut last_luma_thumb: Option<Vec<u8>> = None;
+    let mut last_dhash: Option<u64> = None;
+
+    for candidate in candidates {
+        let duplicate_by_delta = candidate
+            .luma_thumb
+            .as_ref()
+            .zip(last_luma_thumb.as_ref())
+            .is_some_and(|(thumb, previous)| mean_abs_delta(thumb, previous) <= delta_threshold);
+        let duplicate_by_hash = candidate
+            .dhash
+            .zip(last_dhash)
+            .is_some_and(|(hash, previous)| hamming_distance(hash, previous) <= distance_threshold);
+
+        if duplicate_by_delta || duplicate_by_hash {
+            delete_candidate_file(&candidate);
+            continue;
+        }
+
+        if let Some(thumb) = candidate.luma_thumb.as_ref() {
+            last_luma_thumb = Some(thumb.clone());
+        }
+        if candidate.dhash.is_some() {
+            last_dhash = candidate.dhash;
+        }
+        kept.push(candidate);
+    }
+
+    kept
+}
+
+fn cap_frame_candidates(candidates: Vec<FrameCandidate>, max_frames: usize) -> Vec<FrameCandidate> {
+    if candidates.len() <= max_frames {
+        return candidates;
+    }
+
+    let keep_indices = even_sample_indices(candidates.len(), max_frames);
+    let mut selected = Vec::with_capacity(keep_indices.len());
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if keep_indices.contains(&index) {
+            selected.push(candidate);
+        } else {
+            delete_candidate_file(&candidate);
+        }
     }
 
     selected
+}
+
+fn even_sample_indices(count: usize, n: usize) -> Vec<usize> {
+    if count == 0 || n == 0 {
+        return Vec::new();
+    }
+    if n >= count {
+        return (0..count).collect();
+    }
+    if n == 1 {
+        return vec![0];
+    }
+
+    let last = count - 1;
+    (0..n)
+        .map(|idx| (idx * last + (n - 1) / 2) / (n - 1))
+        .collect()
+}
+
+fn delete_candidate_files(candidates: &[FrameCandidate]) {
+    for candidate in candidates {
+        delete_candidate_file(candidate);
+    }
+}
+
+fn delete_candidate_file(candidate: &FrameCandidate) {
+    let _ = std::fs::remove_file(&candidate.path);
 }
 
 async fn enrich_frame_artifacts(
@@ -870,7 +1035,7 @@ mod tests {
     use vidx_core::TranscriptSegment;
 
     #[test]
-    fn test_select_frame_timestamps_bounds() {
+    fn test_build_frame_requests_bounds_without_cap() {
         let scenes = vec![
             SceneChange {
                 at_sec: 10.0,
@@ -881,10 +1046,89 @@ mod tests {
                 score: 0.0,
             },
         ];
-        let stamps = select_frame_timestamps(60.0, &scenes, 20.0, 5);
-        assert!(!stamps.is_empty());
-        assert!(stamps.iter().all(|sec| *sec >= 0.0 && *sec <= 60.0));
-        assert!(stamps.len() <= 5);
+        let requests = build_frame_requests(60.0, &scenes, 20.0);
+
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.at_sec >= 0.0 && request.at_sec <= 60.0)
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.kind == FrameKind::SceneChange)
+        );
+        assert!(
+            requests.len() > 5,
+            "candidate generation must not apply frame caps"
+        );
+    }
+
+    fn frame_candidate(at_sec: f64, luma: Option<Vec<u8>>) -> FrameCandidate {
+        FrameCandidate {
+            path: format!("/tmp/nonexistent_frame_{at_sec:.1}.jpg"),
+            at_sec,
+            kind: FrameKind::SceneChange,
+            dhash: None,
+            luma_thumb: luma,
+        }
+    }
+
+    #[test]
+    fn test_even_sample_indices_preserves_first_and_last() {
+        assert_eq!(even_sample_indices(10, 4), vec![0, 3, 6, 9]);
+        assert_eq!(even_sample_indices(10, 1), vec![0]);
+        assert_eq!(even_sample_indices(3, 5), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_select_frame_candidates_dedupes_before_cap() {
+        let candidates = vec![
+            frame_candidate(0.0, Some(vec![0, 0, 0, 0])),
+            frame_candidate(1.0, Some(vec![0, 0, 0, 0])),
+            frame_candidate(2.0, Some(vec![255, 255, 255, 255])),
+            frame_candidate(3.0, Some(vec![255, 255, 255, 255])),
+            frame_candidate(4.0, Some(vec![0, 0, 0, 0])),
+        ];
+
+        let artifact = select_frame_candidates(candidates, 10, 2.0, 0);
+
+        assert_eq!(artifact.selection.candidate_count, 5);
+        assert_eq!(artifact.selection.deduped_count, 2);
+        assert_eq!(artifact.selection.capped_count, 0);
+        assert_eq!(artifact.frames.len(), 3);
+        assert_eq!(
+            artifact
+                .frames
+                .iter()
+                .map(|frame| frame.at_sec)
+                .collect::<Vec<_>>(),
+            vec![0.0, 2.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn test_select_frame_candidates_caps_after_dedup_and_spans_tail() {
+        let candidates = (0..12)
+            .map(|idx| frame_candidate(idx as f64, Some(vec![idx as u8; 4])))
+            .collect::<Vec<_>>();
+
+        let artifact = select_frame_candidates(candidates, 5, 0.0, 0);
+
+        assert_eq!(artifact.selection.candidate_count, 12);
+        assert_eq!(artifact.selection.selected_count, 5);
+        assert_eq!(artifact.selection.capped_count, 7);
+        assert_eq!(artifact.frames.first().unwrap().at_sec, 0.0);
+        assert_eq!(artifact.frames.last().unwrap().at_sec, 11.0);
+        assert_eq!(
+            artifact
+                .frames
+                .iter()
+                .map(|frame| frame.at_sec)
+                .collect::<Vec<_>>(),
+            vec![0.0, 3.0, 6.0, 8.0, 11.0]
+        );
     }
 
     #[test]
