@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vidx_core::{Config, FrameDetail, TimeRange, VidxError};
@@ -87,6 +89,28 @@ enum Commands {
         #[arg(long, value_parser = ["transcript", "efficient", "balanced", "complete"])]
         detail: Option<String>,
     },
+
+    /// Check local tool and environment readiness
+    Doctor {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct DoctorReport {
+    ok: bool,
+    tools: Vec<DoctorCheck>,
+    env: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct DoctorCheck {
+    name: String,
+    target: String,
+    ok: bool,
+    detail: String,
 }
 
 #[tokio::main]
@@ -120,6 +144,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Estimate { video, detail } => {
             estimate_command(video, detail).await?;
+        }
+        Commands::Doctor { json } => {
+            doctor_command(json).await?;
         }
     }
 
@@ -305,6 +332,110 @@ async fn estimate_command(
     }
 
     Ok(())
+}
+
+async fn doctor_command(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(None)?;
+    let report = build_doctor_report(&config);
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_doctor_human(&report));
+    }
+
+    Ok(())
+}
+
+fn build_doctor_report(config: &Config) -> DoctorReport {
+    let tools = vec![
+        check_tool("ffmpeg", &config.media.ffmpeg_path, "-version"),
+        check_tool("ffprobe", &config.media.ffprobe_path, "-version"),
+        check_tool("whisper-cli", &config.asr.whisper_cpp.binary_path, "--help"),
+        check_tool("tesseract", &config.vision.ocr.adapter, "--version"),
+    ];
+    let env = vec![check_env("ANTHROPIC_API_KEY")];
+    let ok = tools.iter().chain(env.iter()).all(|check| check.ok);
+
+    DoctorReport { ok, tools, env }
+}
+
+fn check_tool(name: &str, path: &str, probe_arg: &str) -> DoctorCheck {
+    match Command::new(path).arg(probe_arg).output() {
+        Ok(output) if output.status.success() => DoctorCheck {
+            name: name.to_string(),
+            target: path.to_string(),
+            ok: true,
+            detail: "available".to_string(),
+        },
+        Ok(output) => DoctorCheck {
+            name: name.to_string(),
+            target: path.to_string(),
+            ok: false,
+            detail: format!("exited with {}", output.status),
+        },
+        Err(err) => DoctorCheck {
+            name: name.to_string(),
+            target: path.to_string(),
+            ok: false,
+            detail: err.to_string(),
+        },
+    }
+}
+
+fn check_env(name: &str) -> DoctorCheck {
+    let ok = std::env::var(name)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+
+    DoctorCheck {
+        name: name.to_string(),
+        target: name.to_string(),
+        ok,
+        detail: if ok {
+            "set".to_string()
+        } else {
+            "not set".to_string()
+        },
+    }
+}
+
+fn format_doctor_human(report: &DoctorReport) -> String {
+    let mut lines = vec![
+        "vidx doctor".to_string(),
+        String::new(),
+        "Tools:".to_string(),
+    ];
+    for check in &report.tools {
+        lines.push(format_doctor_check(check));
+    }
+    lines.extend([String::new(), "Environment:".to_string()]);
+    for check in &report.env {
+        lines.push(format_doctor_check(check));
+    }
+    lines.extend([
+        String::new(),
+        format!(
+            "Overall: {}",
+            if report.ok {
+                "ready"
+            } else {
+                "needs attention"
+            }
+        ),
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
+fn format_doctor_check(check: &DoctorCheck) -> String {
+    format!(
+        "  {} {} ({}) - {}",
+        if check.ok { "ok" } else { "missing" },
+        check.name,
+        check.target,
+        check.detail
+    )
 }
 
 fn apply_detail_override(
@@ -529,6 +660,55 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_parse_doctor() {
+        let args = vec!["vidx", "doctor"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Doctor { json } => {
+                assert!(!json);
+            }
+            _ => panic!("Expected Doctor command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_doctor_json() {
+        let args = vec!["vidx", "doctor", "--json"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Doctor { json } => {
+                assert!(json);
+            }
+            _ => panic!("Expected Doctor command"),
+        }
+    }
+
+    #[test]
+    fn test_format_doctor_human() {
+        let report = sample_doctor_report();
+        let output = format_doctor_human(&report);
+
+        assert!(output.contains("vidx doctor"));
+        assert!(output.contains("ok ffmpeg (ffmpeg) - available"));
+        assert!(output.contains("missing whisper-cli (whisper-cli) - not found"));
+        assert!(output.contains("Environment:"));
+        assert!(output.contains("Overall: needs attention"));
+    }
+
+    #[test]
+    fn test_doctor_report_json_is_machine_readable() {
+        let report = sample_doctor_report();
+        let json = serde_json::to_value(&report).unwrap();
+
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["tools"][0]["name"], "ffmpeg");
+        assert_eq!(json["tools"][1]["ok"], false);
+        assert_eq!(json["env"][0]["target"], "ANTHROPIC_API_KEY");
+    }
+
+    #[test]
     fn test_apply_detail_override() {
         let mut config = Config::default();
         apply_detail_override(&mut config, Some("efficient".to_string())).unwrap();
@@ -556,5 +736,31 @@ mod tests {
         assert_eq!(range.start_sec, 60.0);
         assert_eq!(range.end_sec, Some(90.0));
         assert!(build_time_range(Some("2:00"), Some("1:00")).is_err());
+    }
+
+    fn sample_doctor_report() -> DoctorReport {
+        DoctorReport {
+            ok: false,
+            tools: vec![
+                DoctorCheck {
+                    name: "ffmpeg".to_string(),
+                    target: "ffmpeg".to_string(),
+                    ok: true,
+                    detail: "available".to_string(),
+                },
+                DoctorCheck {
+                    name: "whisper-cli".to_string(),
+                    target: "whisper-cli".to_string(),
+                    ok: false,
+                    detail: "not found".to_string(),
+                },
+            ],
+            env: vec![DoctorCheck {
+                name: "ANTHROPIC_API_KEY".to_string(),
+                target: "ANTHROPIC_API_KEY".to_string(),
+                ok: false,
+                detail: "not set".to_string(),
+            }],
+        }
     }
 }

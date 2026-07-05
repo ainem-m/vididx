@@ -19,7 +19,7 @@ ASR・シーン変化検出・粗分割・意味分割・正規化・出力生�
 このリポジトリは公開可能な形に整理中ですが、現時点ではまだフル機能版ではありません。
 
 - 実装済み: `vidx-core`, `vidx-media`, `vidx-asr`, `vidx-output`, `vidx-segment` の主要機能
-- 実装済み: `vidx-cli` の基本サブコマンド (`process`, `inspect`, `validate`, `estimate`)
+- 実装済み: `vidx-cli` の基本サブコマンド (`process`, `inspect`, `validate`, `estimate`, `doctor`)
 - 部分実装: pipeline runner、semantic chunking の LLM 統合、注釈生成
 - 未完了: OCR / VLM の本統合、CLI の pre-flight check、`--from/--to` の段階実行
 
@@ -86,6 +86,7 @@ vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--ou
 vidx inspect <OUT_DIR>
 vidx validate <JSONL>
 vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
+vidx doctor [--json]
 ```
 
 注意:
@@ -93,6 +94,7 @@ vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
 - `--from` / `--to` は CLI 引数としては存在しますが、現状の実装では pipeline に未接続です
 - `--start` / `--end` / `--timestamps` の時刻は `SS`, `MM:SS`, `HH:MM:SS` を受け付け、元動画の絶対時刻として扱います
 - `--why` は動画を見る目的を `report.md` と各チャンクの `processing_meta.viewing_intent` に残します
+- `doctor --json` は tool/env readiness を機械可読 JSON で出力します
 - 設定ファイルの明示指定オプションはまだありません。`Config::load(None)` により `./vidx.toml` または `~/.config/vidx/config.toml` を自動読込します
 
 ## 出力物
