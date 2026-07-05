@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 vidx-core = { path = "../vidx-core" }
+vidx-media = { path = "../vidx-media" }
 vidx-pipeline = { path = "../vidx-pipeline" }
 vidx-output = { path = "../vidx-output" }
 clap = { workspace = true }

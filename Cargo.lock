@@ -2707,6 +2707,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vidx-core",
+ "vidx-media",
  "vidx-output",
  "vidx-pipeline",
 ]

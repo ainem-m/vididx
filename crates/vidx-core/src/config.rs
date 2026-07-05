@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use crate::error::VidxError;
 use crate::hash;
@@ -89,11 +91,56 @@ pub struct SegmentConfig {
 }
 
 /// Frame extraction configuration.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameDetail {
+    Transcript,
+    Efficient,
+    Balanced,
+    Complete,
+}
+
+impl Default for FrameDetail {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+impl fmt::Display for FrameDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match self {
+            Self::Transcript => "transcript",
+            Self::Efficient => "efficient",
+            Self::Balanced => "balanced",
+            Self::Complete => "complete",
+        };
+        f.write_str(value)
+    }
+}
+
+impl FromStr for FrameDetail {
+    type Err = VidxError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "transcript" => Ok(Self::Transcript),
+            "efficient" => Ok(Self::Efficient),
+            "balanced" => Ok(Self::Balanced),
+            "complete" => Ok(Self::Complete),
+            _ => Err(VidxError::Config(format!(
+                "Invalid frame detail: {value}. Expected transcript, efficient, balanced, or complete"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FramesConfig {
+    pub detail: FrameDetail,
     pub periodic_interval_sec: f64,
     pub scene_change_threshold: f64,
+    pub max_frames: usize,
     pub max_analyzed_per_chunk: usize,
     pub dhash_distance_threshold: usize,
 }
@@ -101,11 +148,44 @@ pub struct FramesConfig {
 impl Default for FramesConfig {
     fn default() -> Self {
         Self {
+            detail: FrameDetail::Balanced,
             periodic_interval_sec: 5.0,
             scene_change_threshold: 0.4,
+            max_frames: 100,
             max_analyzed_per_chunk: 8,
             dhash_distance_threshold: 10,
         }
+    }
+}
+
+impl FramesConfig {
+    /// Return the frame cap implied by the current detail profile and duration.
+    pub fn frame_budget_for_duration(&self, duration_sec: f64) -> Option<usize> {
+        match self.detail {
+            FrameDetail::Transcript => Some(0),
+            FrameDetail::Efficient => Some(self.max_frames.min(50).max(1)),
+            FrameDetail::Balanced => Some(Self::auto_frame_budget(duration_sec, self.max_frames)),
+            FrameDetail::Complete => None,
+        }
+    }
+
+    /// Duration-aware budget for balanced full-video scans.
+    pub fn auto_frame_budget(duration_sec: f64, configured_max_frames: usize) -> usize {
+        let target = if duration_sec <= 0.0 {
+            1
+        } else if duration_sec <= 30.0 {
+            (duration_sec.round() as usize).max(12)
+        } else if duration_sec <= 60.0 {
+            40
+        } else if duration_sec <= 180.0 {
+            60
+        } else if duration_sec <= 600.0 {
+            80
+        } else {
+            configured_max_frames
+        };
+
+        target.min(configured_max_frames.max(1))
     }
 }
 
@@ -429,8 +509,49 @@ mod tests {
     fn test_default_config_values() {
         let cfg = Config::default();
         assert_eq!(cfg.segment.coarse.max_duration_sec, 300.0);
+        assert_eq!(cfg.frames.detail, FrameDetail::Balanced);
         assert_eq!(cfg.frames.periodic_interval_sec, 5.0);
+        assert_eq!(cfg.frames.max_frames, 100);
         assert_eq!(cfg.llm.max_concurrency, 4);
+    }
+
+    #[test]
+    fn test_frame_detail_parse_and_display() {
+        assert_eq!(
+            "transcript".parse::<FrameDetail>().unwrap(),
+            FrameDetail::Transcript
+        );
+        assert_eq!(
+            "efficient".parse::<FrameDetail>().unwrap(),
+            FrameDetail::Efficient
+        );
+        assert_eq!(FrameDetail::Balanced.to_string(), "balanced");
+        assert!("heavy".parse::<FrameDetail>().is_err());
+    }
+
+    #[test]
+    fn test_frame_budget_for_duration_by_detail() {
+        let mut frames = FramesConfig::default();
+
+        frames.detail = FrameDetail::Transcript;
+        assert_eq!(frames.frame_budget_for_duration(120.0), Some(0));
+
+        frames.detail = FrameDetail::Efficient;
+        assert_eq!(frames.frame_budget_for_duration(120.0), Some(50));
+
+        frames.detail = FrameDetail::Balanced;
+        assert_eq!(frames.frame_budget_for_duration(120.0), Some(60));
+
+        frames.detail = FrameDetail::Complete;
+        assert_eq!(frames.frame_budget_for_duration(120.0), None);
+    }
+
+    #[test]
+    fn test_balanced_budget_is_duration_aware_and_capped() {
+        assert_eq!(FramesConfig::auto_frame_budget(10.0, 100), 12);
+        assert_eq!(FramesConfig::auto_frame_budget(45.0, 100), 40);
+        assert_eq!(FramesConfig::auto_frame_budget(300.0, 70), 70);
+        assert_eq!(FramesConfig::auto_frame_budget(900.0, 100), 100);
     }
 
     #[test]

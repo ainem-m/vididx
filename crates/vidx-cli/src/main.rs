@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use vidx_core::{Config, VidxError};
+use vidx_core::{Config, FrameDetail, VidxError};
+use vidx_media::probe;
 use vidx_pipeline::{JobContext, Manifest, run_pipeline};
 
 #[derive(Parser)]
@@ -43,6 +44,10 @@ enum Commands {
         /// Output directory
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
+
+        /// Frame detail profile: transcript, efficient, balanced, or complete
+        #[arg(long, value_parser = ["transcript", "efficient", "balanced", "complete"])]
+        detail: Option<String>,
     },
 
     /// Inspect output of a processing job
@@ -61,6 +66,10 @@ enum Commands {
     Estimate {
         /// Path to the video file
         video: PathBuf,
+
+        /// Frame detail profile for visual coverage estimate
+        #[arg(long, value_parser = ["transcript", "efficient", "balanced", "complete"])]
+        detail: Option<String>,
     },
 }
 
@@ -76,8 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             to,
             force,
             output,
+            detail,
         } => {
-            process_command(video, video_id, from, to, force, output).await?;
+            process_command(video, video_id, from, to, force, output, detail).await?;
         }
         Commands::Inspect { out_dir } => {
             inspect_command(out_dir).await?;
@@ -85,8 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Validate { jsonl } => {
             validate_command(jsonl).await?;
         }
-        Commands::Estimate { video } => {
-            estimate_command(video).await?;
+        Commands::Estimate { video, detail } => {
+            estimate_command(video, detail).await?;
         }
     }
 
@@ -100,6 +110,7 @@ async fn process_command(
     _to: Option<usize>,
     force: bool,
     output: Option<PathBuf>,
+    detail: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Pre-flight checks
     check_video_exists(&video)?;
@@ -120,7 +131,8 @@ async fn process_command(
     // Load or create manifest
     let manifest_path = out_dir.join("manifest.json");
     let source_hash = vidx_core::hash::sha256_file(&video)?;
-    let config = Config::load(None)?;
+    let mut config = Config::load(None)?;
+    apply_detail_override(&mut config, detail)?;
     let config_hash = format!(
         "sha256:{}",
         serde_json::to_string(&config).unwrap_or_default()
@@ -210,12 +222,21 @@ async fn validate_command(jsonl: PathBuf) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-async fn estimate_command(video: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+async fn estimate_command(
+    video: PathBuf,
+    detail: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     check_video_exists(&video)?;
+    let mut config = Config::load(None)?;
+    apply_detail_override(&mut config, detail)?;
 
     let metadata = fs::metadata(&video)?;
     let size_bytes = metadata.len();
     let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+    let media_probe = probe(&config.media.ffprobe_path, &video).await.ok();
+    let duration_sec = media_probe.as_ref().map(|probe| probe.duration_sec);
+    let frame_budget =
+        duration_sec.map(|duration| config.frames.frame_budget_for_duration(duration));
 
     // Rough estimates
     let est_chunks = (size_mb / 10.0).max(5.0) as usize;
@@ -224,11 +245,40 @@ async fn estimate_command(video: PathBuf) -> Result<(), Box<dyn std::error::Erro
 
     println!("Video: {}", video.display());
     println!("File size: {:.1} MB", size_mb);
+    if let Some(duration) = duration_sec {
+        println!("Duration: {:.1}s", duration);
+    } else {
+        println!("Duration: unknown (ffprobe unavailable or failed)");
+    }
     println!("\nEstimates:");
     println!("  Chunks: ~{}", est_chunks);
     println!("  Output size: ~{} MB", est_output_mb);
     println!("  Processing time: ~{} min", est_time_min);
+    println!("  Frame detail: {}", config.frames.detail);
+    match frame_budget {
+        Some(Some(frames)) => println!("  Visual frames: up to {}", frames),
+        Some(None) => println!("  Visual frames: uncapped"),
+        None => println!("  Visual frames: unknown"),
+    }
+    if matches!(config.frames.detail, FrameDetail::Balanced) {
+        if let Some(duration) = duration_sec.filter(|duration| *duration > 600.0) {
+            println!(
+                "  Warning: balanced detail is sparse for long videos ({:.1}s); use a focused range or complete detail for denser coverage",
+                duration
+            );
+        }
+    }
 
+    Ok(())
+}
+
+fn apply_detail_override(
+    config: &mut Config,
+    detail: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(detail) = detail {
+        config.frames.detail = detail.parse::<FrameDetail>()?;
+    }
     Ok(())
 }
 
@@ -291,6 +341,19 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_parse_process_with_detail() {
+        let args = vec!["vidx", "process", "video.mp4", "--detail", "transcript"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Process { detail, .. } => {
+                assert_eq!(detail, Some("transcript".to_string()));
+            }
+            _ => panic!("Expected Process command"),
+        }
+    }
+
+    #[test]
     fn test_cli_parse_inspect() {
         let args = vec!["vidx", "inspect", "output"];
         let cli = Cli::try_parse_from(args).unwrap();
@@ -322,10 +385,31 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
 
         match cli.command {
-            Commands::Estimate { video } => {
+            Commands::Estimate { video, detail } => {
                 assert_eq!(video, PathBuf::from("video.mp4"));
+                assert_eq!(detail, None);
             }
             _ => panic!("Expected Estimate command"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_estimate_with_detail() {
+        let args = vec!["vidx", "estimate", "video.mp4", "--detail", "complete"];
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        match cli.command {
+            Commands::Estimate { detail, .. } => {
+                assert_eq!(detail, Some("complete".to_string()));
+            }
+            _ => panic!("Expected Estimate command"),
+        }
+    }
+
+    #[test]
+    fn test_apply_detail_override() {
+        let mut config = Config::default();
+        apply_detail_override(&mut config, Some("efficient".to_string())).unwrap();
+        assert_eq!(config.frames.detail, FrameDetail::Efficient);
     }
 }

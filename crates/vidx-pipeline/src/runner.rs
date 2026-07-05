@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::stage::JobContext;
 use vidx_asr::{AsrAdapter, WhisperCppAdapter};
 use vidx_core::{
-    AnnotatedChunk, Chunk, ContentType, FrameKind, ImageRef, ModalityFlags, NormalizedChunk,
-    ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TranscriptTimeline, VidxError,
+    AnnotatedChunk, Chunk, ContentType, FrameDetail, FrameKind, ImageRef, ModalityFlags,
+    NormalizedChunk, ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TranscriptTimeline,
+    VidxError,
 };
 use vidx_llm::AnthropicClient;
 use vidx_media::{detect_scene_changes, detect_silence, extract_audio, extract_frames, probe};
@@ -52,11 +53,13 @@ struct FrameStageArtifact {
 
 #[derive(Debug, Serialize)]
 struct FrameSelectionReport {
+    detail: FrameDetail,
+    engine: String,
     candidate_count: usize,
     selected_count: usize,
     deduped_count: usize,
     capped_count: usize,
-    max_frames: usize,
+    max_frames: Option<usize>,
     dedup_method: String,
     fallback: bool,
     warning: Option<String>,
@@ -147,7 +150,44 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     .await?;
 
     let frame_stage = run_stage(&ctx, STAGES[5], &input_hash, async {
-        let stage = if media_probe.has_video {
+        let detail = ctx.config.frames.detail;
+        let budget = ctx
+            .config
+            .frames
+            .frame_budget_for_duration(media_probe.duration_sec);
+        let stage = if !media_probe.has_video {
+            FrameStageArtifact {
+                frames: Vec::new(),
+                selection: FrameSelectionReport {
+                    detail,
+                    engine: "none".to_string(),
+                    candidate_count: 0,
+                    selected_count: 0,
+                    deduped_count: 0,
+                    capped_count: 0,
+                    max_frames: budget,
+                    dedup_method: "none".to_string(),
+                    fallback: true,
+                    warning: Some("video stream not available".to_string()),
+                },
+            }
+        } else if detail == FrameDetail::Transcript {
+            FrameStageArtifact {
+                frames: Vec::new(),
+                selection: FrameSelectionReport {
+                    detail,
+                    engine: "transcript_only".to_string(),
+                    candidate_count: 0,
+                    selected_count: 0,
+                    deduped_count: 0,
+                    capped_count: 0,
+                    max_frames: budget,
+                    dedup_method: "none".to_string(),
+                    fallback: false,
+                    warning: Some("frame extraction skipped by transcript detail".to_string()),
+                },
+            }
+        } else {
             let requests = build_frame_requests(
                 media_probe.duration_sec,
                 &scenes,
@@ -180,24 +220,13 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
 
             select_frame_candidates(
                 candidates,
-                ctx.config.frames.max_analyzed_per_chunk.max(8),
+                budget,
                 FRAME_DELTA_DEDUP_THRESHOLD,
                 ctx.config.frames.dhash_distance_threshold,
+                detail,
+                frame_engine_for_detail(detail).to_string(),
+                frame_warning_for_detail(detail, media_probe.duration_sec),
             )
-        } else {
-            FrameStageArtifact {
-                frames: Vec::new(),
-                selection: FrameSelectionReport {
-                    candidate_count: 0,
-                    selected_count: 0,
-                    deduped_count: 0,
-                    capped_count: 0,
-                    max_frames: 0,
-                    dedup_method: "none".to_string(),
-                    fallback: true,
-                    warning: Some("video stream not available".to_string()),
-                },
-            }
         };
         Ok((ctx.out_dir.join("stage5_frames.json"), stage))
     })
@@ -446,6 +475,32 @@ fn frame_kind_priority(kind: &FrameKind) -> u8 {
         FrameKind::Keyframe => 3,
         FrameKind::FirstFrame => 2,
         FrameKind::Periodic | FrameKind::Uniform => 1,
+    }
+}
+
+fn frame_engine_for_detail(detail: FrameDetail) -> &'static str {
+    match detail {
+        FrameDetail::Transcript => "transcript_only",
+        FrameDetail::Efficient => "periodic_scene_keyframe_pending",
+        FrameDetail::Balanced => "periodic_scene",
+        FrameDetail::Complete => "periodic_scene_uncapped",
+    }
+}
+
+fn frame_warning_for_detail(detail: FrameDetail, duration_sec: f64) -> Option<String> {
+    match detail {
+        FrameDetail::Efficient => Some(
+            "efficient detail currently uses periodic+scene candidates until keyframe extraction lands"
+                .to_string(),
+        ),
+        FrameDetail::Balanced if duration_sec > 600.0 => Some(format!(
+            "balanced detail is sparse for long videos ({:.1}s); use a focused range or complete detail for denser coverage",
+            duration_sec
+        )),
+        FrameDetail::Complete if duration_sec > 600.0 => Some(
+            "complete detail is uncapped and may produce many image artifacts".to_string(),
+        ),
+        _ => None,
     }
 }
 
@@ -724,16 +779,21 @@ fn collect_chunk_visual_data(
 
 fn select_frame_candidates(
     candidates: Vec<FrameCandidate>,
-    max_frames: usize,
+    max_frames: Option<usize>,
     delta_threshold: f64,
     distance_threshold: usize,
+    detail: FrameDetail,
+    engine: String,
+    warning: Option<String>,
 ) -> FrameStageArtifact {
     let candidate_count = candidates.len();
-    if candidate_count == 0 || max_frames == 0 {
+    if candidate_count == 0 || max_frames == Some(0) {
         delete_candidate_files(&candidates);
         return FrameStageArtifact {
             frames: Vec::new(),
             selection: FrameSelectionReport {
+                detail,
+                engine,
                 candidate_count,
                 selected_count: 0,
                 deduped_count: candidate_count,
@@ -741,7 +801,7 @@ fn select_frame_candidates(
                 max_frames,
                 dedup_method: "luma_delta_or_dhash".to_string(),
                 fallback: false,
-                warning: None,
+                warning,
             },
         };
     }
@@ -767,6 +827,8 @@ fn select_frame_candidates(
     FrameStageArtifact {
         frames,
         selection: FrameSelectionReport {
+            detail,
+            engine,
             candidate_count,
             selected_count: selected.len(),
             deduped_count,
@@ -774,7 +836,7 @@ fn select_frame_candidates(
             max_frames,
             dedup_method: "luma_delta_or_dhash".to_string(),
             fallback: false,
-            warning: None,
+            warning,
         },
     }
 }
@@ -816,7 +878,13 @@ fn dedupe_frame_candidates(
     kept
 }
 
-fn cap_frame_candidates(candidates: Vec<FrameCandidate>, max_frames: usize) -> Vec<FrameCandidate> {
+fn cap_frame_candidates(
+    candidates: Vec<FrameCandidate>,
+    max_frames: Option<usize>,
+) -> Vec<FrameCandidate> {
+    let Some(max_frames) = max_frames else {
+        return candidates;
+    };
     if candidates.len() <= max_frames {
         return candidates;
     }
@@ -1092,7 +1160,15 @@ mod tests {
             frame_candidate(4.0, Some(vec![0, 0, 0, 0])),
         ];
 
-        let artifact = select_frame_candidates(candidates, 10, 2.0, 0);
+        let artifact = select_frame_candidates(
+            candidates,
+            Some(10),
+            2.0,
+            0,
+            FrameDetail::Balanced,
+            "periodic_scene".to_string(),
+            None,
+        );
 
         assert_eq!(artifact.selection.candidate_count, 5);
         assert_eq!(artifact.selection.deduped_count, 2);
@@ -1114,7 +1190,15 @@ mod tests {
             .map(|idx| frame_candidate(idx as f64, Some(vec![idx as u8; 4])))
             .collect::<Vec<_>>();
 
-        let artifact = select_frame_candidates(candidates, 5, 0.0, 0);
+        let artifact = select_frame_candidates(
+            candidates,
+            Some(5),
+            0.0,
+            0,
+            FrameDetail::Balanced,
+            "periodic_scene".to_string(),
+            None,
+        );
 
         assert_eq!(artifact.selection.candidate_count, 12);
         assert_eq!(artifact.selection.selected_count, 5);
@@ -1128,6 +1212,17 @@ mod tests {
                 .map(|frame| frame.at_sec)
                 .collect::<Vec<_>>(),
             vec![0.0, 3.0, 6.0, 8.0, 11.0]
+        );
+    }
+
+    #[test]
+    fn test_efficient_detail_reports_keyframe_pending_fallback() {
+        let warning = frame_warning_for_detail(FrameDetail::Efficient, 30.0)
+            .expect("efficient fallback warning");
+        assert!(warning.contains("keyframe extraction"));
+        assert_eq!(
+            frame_engine_for_detail(FrameDetail::Efficient),
+            "periodic_scene_keyframe_pending"
         );
     }
 

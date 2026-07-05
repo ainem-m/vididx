@@ -82,10 +82,10 @@ cargo run -p vidx-cli -- estimate ./sample.mp4
 ## サブコマンド
 
 ```text
-vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR]
+vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete]
 vidx inspect <OUT_DIR>
 vidx validate <JSONL>
-vidx estimate <VIDEO>
+vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
 ```
 
 注意:
@@ -147,8 +147,10 @@ max_duration_sec = 300.0
 snap_window_sec = 30.0
 
 [frames]
+detail = "balanced"
 periodic_interval_sec = 5.0
 scene_change_threshold = 0.4
+max_frames = 100
 ```
 
 API キーは設定ファイルではなく環境変数から読みます。

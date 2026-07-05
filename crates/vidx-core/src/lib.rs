@@ -5,6 +5,6 @@ pub mod error;
 pub mod hash;
 pub mod model;
 
-pub use config::Config;
+pub use config::{Config, FrameDetail};
 pub use error::VidxError;
 pub use model::*;
