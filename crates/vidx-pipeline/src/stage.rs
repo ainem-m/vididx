@@ -16,6 +16,7 @@ pub struct JobContext {
     pub config: Config,
     pub time_range: Option<TimeRange>,
     pub cue_timestamps: Vec<f64>,
+    pub viewing_intent: Option<String>,
     pub manifest: Arc<Mutex<Manifest>>,
 }
 
@@ -123,6 +124,7 @@ mod tests {
             config: Config::default(),
             time_range: None,
             cue_timestamps: Vec::new(),
+            viewing_intent: None,
             manifest: Arc::new(Mutex::new(manifest)),
         };
 

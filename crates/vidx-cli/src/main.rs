@@ -60,6 +60,10 @@ enum Commands {
         /// Comma-separated absolute timestamps to pin as visual cue frames
         #[arg(long)]
         timestamps: Option<String>,
+
+        /// Intent lens for downstream report/annotation metadata
+        #[arg(long)]
+        why: Option<String>,
     },
 
     /// Inspect output of a processing job
@@ -101,9 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             start,
             end,
             timestamps,
+            why,
         } => {
             process_command(
-                video, video_id, from, to, force, output, detail, start, end, timestamps,
+                video, video_id, from, to, force, output, detail, start, end, timestamps, why,
             )
             .await?;
         }
@@ -132,6 +137,7 @@ async fn process_command(
     start: Option<String>,
     end: Option<String>,
     timestamps: Option<String>,
+    why: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Pre-flight checks
     check_video_exists(&video)?;
@@ -181,6 +187,10 @@ async fn process_command(
         config,
         time_range,
         cue_timestamps,
+        viewing_intent: why.and_then(|value| {
+            let trimmed = value.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }),
         manifest: Arc::new(Mutex::new(manifest)),
     };
 
@@ -441,6 +451,8 @@ mod tests {
             "1:30",
             "--timestamps",
             "1:05,1:10",
+            "--why",
+            "find the UI break",
         ];
         let cli = Cli::try_parse_from(args).unwrap();
 
@@ -450,12 +462,14 @@ mod tests {
                 start,
                 end,
                 timestamps,
+                why,
                 ..
             } => {
                 assert_eq!(detail, Some("transcript".to_string()));
                 assert_eq!(start, Some("1:00".to_string()));
                 assert_eq!(end, Some("1:30".to_string()));
                 assert_eq!(timestamps, Some("1:05,1:10".to_string()));
+                assert_eq!(why, Some("find the UI break".to_string()));
             }
             _ => panic!("Expected Process command"),
         }

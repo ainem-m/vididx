@@ -11,6 +11,8 @@ pub struct OutputIndex {
     pub total_duration_sec: f64,
     pub chunks_file: String,
     pub markdown_file: String,
+    #[serde(default)]
+    pub report_file: Option<String>,
 }
 
 /// Write annotated chunks to a JSONL file (one JSON object per line).
@@ -224,6 +226,7 @@ mod tests {
             total_duration_sec: 50.0,
             chunks_file: "chunks.jsonl".to_string(),
             markdown_file: "output.md".to_string(),
+            report_file: None,
         };
 
         let result = write_index(&index, &output_path).await;

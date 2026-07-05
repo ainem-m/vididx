@@ -82,7 +82,7 @@ cargo run -p vidx-cli -- estimate ./sample.mp4
 ## サブコマンド
 
 ```text
-vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete] [--start T] [--end T] [--timestamps T1,T2,...]
+vidx process <VIDEO> [--video-id ID] [--from STAGE] [--to STAGE] [--force] [--output DIR] [--detail transcript|efficient|balanced|complete] [--start T] [--end T] [--timestamps T1,T2,...] [--why TEXT]
 vidx inspect <OUT_DIR>
 vidx validate <JSONL>
 vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
@@ -92,6 +92,7 @@ vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
 
 - `--from` / `--to` は CLI 引数としては存在しますが、現状の実装では pipeline に未接続です
 - `--start` / `--end` / `--timestamps` の時刻は `SS`, `MM:SS`, `HH:MM:SS` を受け付け、元動画の絶対時刻として扱います
+- `--why` は動画を見る目的を `report.md` と各チャンクの `processing_meta.viewing_intent` に残します
 - 設定ファイルの明示指定オプションはまだありません。`Config::load(None)` により `./vidx.toml` または `~/.config/vidx/config.toml` を自動読込します
 
 ## 出力物
@@ -104,6 +105,7 @@ vidx estimate <VIDEO> [--detail transcript|efficient|balanced|complete]
 - `<video_id>.chunks.jsonl`
 - `<video_id>.index.json`
 - `<video_id>.md`
+- `report.md`
 
 JSONL の各行はチャンク単位のレコードで、少なくとも以下のような情報を持ちます。
 

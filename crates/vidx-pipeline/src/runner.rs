@@ -355,6 +355,16 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     )
     .await?;
 
+    write_agent_report(
+        &ctx,
+        media_probe.duration_sec,
+        processing_range,
+        &frame_stage.selection,
+        &frame_artifacts,
+        &transcript,
+        &annotated,
+    )?;
+
     write_index(
         &OutputIndex {
             video_id: ctx.video_id.clone(),
@@ -362,6 +372,7 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
             total_duration_sec: media_probe.duration_sec,
             chunks_file: format!("{}.chunks.jsonl", ctx.video_id),
             markdown_file: format!("{}.md", ctx.video_id),
+            report_file: Some("report.md".to_string()),
         },
         &ctx.out_dir.join(format!("{}.index.json", ctx.video_id)),
     )
@@ -895,6 +906,7 @@ fn build_chunks(
                     segmentation_rationale: Some(
                         "coarse+time-based semantic segmentation".to_string(),
                     ),
+                    viewing_intent: ctx.viewing_intent.clone(),
                     asr_adapter: ctx.config.asr.adapter.clone(),
                     vlm_adapter: ctx.config.vision.caption.adapter.clone(),
                     generated_at: Utc::now(),
@@ -1155,6 +1167,144 @@ fn delete_candidate_files(candidates: &[FrameCandidate]) {
 
 fn delete_candidate_file(candidate: &FrameCandidate) {
     let _ = std::fs::remove_file(&candidate.path);
+}
+
+fn write_agent_report(
+    ctx: &JobContext,
+    duration_sec: f64,
+    range: ProcessingRange,
+    selection: &FrameSelectionReport,
+    frames: &[FrameArtifact],
+    transcript: &TranscriptTimeline,
+    chunks: &[AnnotatedChunk],
+) -> Result<(), VidxError> {
+    let report = render_agent_report(
+        ctx,
+        duration_sec,
+        range,
+        selection,
+        frames,
+        transcript,
+        chunks,
+    );
+    std::fs::write(ctx.out_dir.join("report.md"), report)?;
+    Ok(())
+}
+
+fn render_agent_report(
+    ctx: &JobContext,
+    duration_sec: f64,
+    range: ProcessingRange,
+    selection: &FrameSelectionReport,
+    frames: &[FrameArtifact],
+    transcript: &TranscriptTimeline,
+    chunks: &[AnnotatedChunk],
+) -> String {
+    let mut lines = vec![
+        format!("# vidx report: {}", ctx.video_id),
+        String::new(),
+        format!("- Source: `{}`", ctx.source_path.display()),
+        format!("- Duration: {}", format_timecode(duration_sec)),
+        format!(
+            "- Focus range: {} -> {} ({:.1}s)",
+            format_timecode(range.start_sec),
+            format_timecode(range.end_sec),
+            range.duration_sec()
+        ),
+        format!("- Detail: {}", selection.detail),
+        format!("- Engine: {}", selection.engine),
+        format!(
+            "- Frames: {} selected from {} candidates ({} deduped, {} capped)",
+            selection.selected_count,
+            selection.candidate_count,
+            selection.deduped_count,
+            selection.capped_count
+        ),
+        format!(
+            "- Cue frames: {} pinned, {} dropped outside range",
+            selection.pinned_count, selection.dropped_cue_count
+        ),
+        format!(
+            "- Processing path: {}",
+            if selection.fallback {
+                "degraded"
+            } else {
+                "primary"
+            }
+        ),
+        format!("- Transcript segments: {}", transcript.segments.len()),
+        format!("- Chunks: {}", chunks.len()),
+    ];
+
+    if let Some(intent) = ctx
+        .viewing_intent
+        .as_deref()
+        .filter(|intent| !intent.trim().is_empty())
+    {
+        lines.push(format!("- Viewing intent: {}", intent.trim()));
+    }
+    if let Some(warning) = selection.warning.as_deref() {
+        lines.push(format!("- Warning: {}", warning));
+    }
+
+    lines.extend([String::new(), "## Frames".to_string(), String::new()]);
+    if frames.is_empty() {
+        lines.push("_No frames selected._".to_string());
+    } else {
+        for frame in frames {
+            lines.push(format!(
+                "- `{}` (t={}, reason={})",
+                frame.path,
+                format_timecode(frame.at_sec),
+                frame.kind_string()
+            ));
+        }
+    }
+
+    lines.extend([String::new(), "## Transcript".to_string(), String::new()]);
+    if transcript.segments.is_empty() {
+        lines.push("_No transcript segments available._".to_string());
+    } else {
+        for segment in &transcript.segments {
+            lines.push(format!(
+                "- [{} -> {}] {}",
+                format_timecode(segment.start_sec),
+                format_timecode(segment.end_sec),
+                segment.text
+            ));
+        }
+    }
+
+    lines.extend([String::new(), "## Chunks".to_string(), String::new()]);
+    if chunks.is_empty() {
+        lines.push("_No chunks generated._".to_string());
+    } else {
+        for chunk in chunks {
+            lines.push(format!(
+                "- {} ({} -> {}): {}",
+                chunk.chunk_id,
+                format_timecode(chunk.start_sec),
+                format_timecode(chunk.end_sec),
+                chunk.title
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+impl FrameArtifact {
+    fn kind_string(&self) -> &'static str {
+        match &self.kind {
+            FrameKind::Periodic => "periodic",
+            FrameKind::SceneChange => "scene-change",
+            FrameKind::FirstFrame => "first-frame",
+            FrameKind::Keyframe => "keyframe",
+            FrameKind::Uniform => "uniform",
+            FrameKind::TimestampCue => "timestamp-cue",
+        }
+    }
 }
 
 async fn enrich_frame_artifacts(
@@ -1657,6 +1807,7 @@ mod tests {
             config,
             time_range: None,
             cue_timestamps: Vec::new(),
+            viewing_intent: None,
             manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
         };
         let annotated = vec![AnnotatedChunk {
@@ -1704,6 +1855,105 @@ mod tests {
         assert!(chunks[0].image_refs[0].analyzed);
         assert!(chunks[0].embedding_text.contains("Save Project"));
         assert!(chunks[0].embedding_text.contains("Settings dialog"));
+        assert_eq!(chunks[0].processing_meta.viewing_intent, None);
+    }
+
+    #[test]
+    fn test_render_agent_report_includes_agent_readable_context() {
+        let config = Config::default();
+        let manifest = Manifest::new("test_video", "/tmp/test.mp4", "sha256:src", "sha256:cfg");
+        let ctx = JobContext {
+            video_id: "test_video".to_string(),
+            source_path: PathBuf::from("/tmp/test.mp4"),
+            out_dir: PathBuf::from("/tmp/out"),
+            config,
+            time_range: Some(TimeRange {
+                start_sec: 10.0,
+                end_sec: Some(40.0),
+            }),
+            cue_timestamps: vec![12.0],
+            viewing_intent: Some("find the UI break".to_string()),
+            manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
+        };
+        let selection = FrameSelectionReport {
+            detail: FrameDetail::Efficient,
+            engine: "periodic_scene_keyframe_pending".to_string(),
+            focus_start_sec: 10.0,
+            focus_end_sec: 40.0,
+            pinned_count: 1,
+            dropped_cue_count: 0,
+            candidate_count: 5,
+            selected_count: 2,
+            deduped_count: 2,
+            capped_count: 1,
+            max_frames: Some(2),
+            dedup_method: "dhash_luma_delta".to_string(),
+            fallback: true,
+            warning: Some("keyframe extraction is not implemented yet".to_string()),
+        };
+        let frames = vec![
+            FrameArtifact {
+                path: "images/test_video/frame_0001.jpg".to_string(),
+                at_sec: 12.0,
+                kind: FrameKind::TimestampCue,
+                analyzed: false,
+                ocr_text: None,
+                visual_caption: None,
+            },
+            FrameArtifact {
+                path: "images/test_video/frame_0002.jpg".to_string(),
+                at_sec: 30.0,
+                kind: FrameKind::SceneChange,
+                analyzed: false,
+                ocr_text: None,
+                visual_caption: None,
+            },
+        ];
+        let transcript = TranscriptTimeline {
+            segments: vec![TranscriptSegment {
+                start_sec: 10.0,
+                end_sec: 20.0,
+                text: "open settings".to_string(),
+                speaker: None,
+                confidence: None,
+            }],
+        };
+        let chunks = vec![AnnotatedChunk {
+            chunk_id: "test_video_chunk_0000".to_string(),
+            parent_segment_id: "test_video_seg_0000".to_string(),
+            start_sec: 10.0,
+            end_sec: 40.0,
+            transcript_text: "open settings".to_string(),
+            title: "Settings flow".to_string(),
+            summary: "User opens settings".to_string(),
+            keywords: vec!["settings".to_string()],
+        }];
+
+        let report = render_agent_report(
+            &ctx,
+            60.0,
+            ProcessingRange {
+                start_sec: 10.0,
+                end_sec: 40.0,
+            },
+            &selection,
+            &frames,
+            &transcript,
+            &chunks,
+        );
+
+        assert!(report.contains("# vidx report: test_video"));
+        assert!(report.contains("- Viewing intent: find the UI break"));
+        assert!(report.contains("- Frames: 2 selected from 5 candidates (2 deduped, 1 capped)"));
+        assert!(report.contains("- Cue frames: 1 pinned, 0 dropped outside range"));
+        assert!(report.contains("- Processing path: degraded"));
+        assert!(report.contains("- Warning: keyframe extraction is not implemented yet"));
+        assert!(report.contains("`images/test_video/frame_0001.jpg`"));
+        assert!(report.contains("reason=timestamp-cue"));
+        assert!(report.contains("[00:00:10.000 -> 00:00:20.000] open settings"));
+        assert!(
+            report.contains("test_video_chunk_0000 (00:00:10.000 -> 00:00:40.000): Settings flow")
+        );
     }
 
     #[test]
@@ -1718,6 +1968,7 @@ mod tests {
             config,
             time_range: None,
             cue_timestamps: Vec::new(),
+            viewing_intent: None,
             manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
         };
 
