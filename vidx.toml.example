@@ -37,6 +37,7 @@ vlm_max_per_chunk = 3
 [llm]
 adapter = "auto"                       # auto | ollama | openai_compatible | anthropic |
                                        # codex | codex_api | codex_cli | heuristic
+                                       # auto: Anthropic if ANTHROPIC_API_KEY is set, else Ollama
 model = ""                             # empty: provider default
 max_concurrency = 4
 
@@ -85,6 +86,21 @@ target_max_sec = 90.0
 #|
 #| [llm]
 #| adapter = "auto"
+
+# --- profile: offline
+# The default LLM can send transcripts, on-screen text and questions to Anthropic when
+# ANTHROPIC_API_KEY is set. This profile disables LLM and VLM requests and model downloads.
+# Cache both models first with vidx models pull cohere-transcribe-2.0-nano
+# and vidx models pull nemotron-3-diarization. Omit --codex and remote ASR overrides.
+#| [asr]
+#| adapter = "cohere"
+#| auto_download = false
+#|
+#| [vision]
+#| vlm_adapter = "none"
+#|
+#| [llm]
+#| adapter = "heuristic"
 
 # --- profile: Codex (same as `--codex` on the command line)
 # Uses CODEX_API_KEY / OPENAI_API_KEY if set, else the logged-in `codex` CLI. Transcript

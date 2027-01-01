@@ -6,6 +6,20 @@ Use this skill when an agent needs to inspect a local video file with `vidx` and
 
 - Use local video files only. URL input is intentionally unsupported by `vidx watch`; download externally first if a URL must be analyzed.
 - Do not paste secrets into commands. API keys are read from local environment variables when configured.
+- Check where the recording will be processed. When `ANTHROPIC_API_KEY` is set, the default configuration sends the transcript, on-screen text and viewing question to Anthropic even without `--codex`. For private recordings, use the following offline `vidx.toml` unless the user has authorized external processing. Cache the two default models in advance and omit `--codex` and remote ASR overrides.
+
+  ```toml
+  [asr]
+  adapter = "cohere"
+  auto_download = false
+
+  [vision]
+  vlm_adapter = "none"
+
+  [llm]
+  adapter = "heuristic"
+  ```
+
 - Treat fallback or degraded transcript/frame paths in `report.md` as evidence, not as success.
 
 ## Workflow
@@ -25,7 +39,7 @@ Use this skill when an agent needs to inspect a local video file with `vidx` and
 3. Read the artifacts printed by the command:
 
    - `report.md` for source metadata, warnings, grounded steps (what was said next to the screen that shows it), frames, transcript, and chunk list.
-   - `<video_id>.md` for chunk-oriented Markdown.
+   - The Markdown path printed by `watch`, usually `<video_id>.md`. An ID of `report` uses `<video_id>.chunks.md` to keep the report separate.
    - `<video_id>.chunks.jsonl` for retrieval records and processing metadata.
    - `images/<video_id>/gen_<hash>/` for extracted frames. Image paths in all outputs are relative to the output directory.
 
