@@ -4,8 +4,8 @@ use clap::Args;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use vidx_asr::ModelFamily;
 use vidx_asr::models::{ModelSpec, classify_model};
+use vidx_asr::{ModelFamily, check_diarization_setting};
 use vidx_core::config::{LlmConfig, VisionConfig};
 use vidx_core::{
     AsrAdapterKind, Config, FrameDetail, LlmAdapterKind, TimeRange, VidxError, VlmAdapterKind,
@@ -201,6 +201,7 @@ fn apply_overrides(config: &mut Config, args: &RunArgs) -> anyhow::Result<()> {
     if args.no_diarize {
         config.asr.diarize = false;
     }
+    check_diarization_setting(&config.asr)?;
     Ok(())
 }
 
@@ -419,6 +420,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.asr.api_model, "whisper-large-v3");
+
+        // Multitalker cannot tell speakers apart without the diarization model.
+        for multitalker in [
+            ["--asr", "multitalker-tdt", "--no-diarize"],
+            ["--model", "multitalker-tdt-0.6b-v3", "--no-diarize"],
+        ] {
+            let error = overridden(Config::default(), &multitalker).unwrap_err();
+            assert!(error.to_string().contains("parakeet_tdt"), "{error}");
+            assert!(overridden(Config::default(), &multitalker[..2]).is_ok());
+        }
 
         for rejected in [
             ["--asr", "siri"],

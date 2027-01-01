@@ -26,13 +26,13 @@ pub use diarize::{
 };
 pub use hallucination::filter_hallucinations;
 pub use models::{
-    MODEL_PRESETS, ModelFamily, ModelPreset, ModelResolver, ONNX_MODEL_PRESETS, OnnxModelPreset,
-    default_model_dir, find_onnx_preset, find_preset,
+    MODEL_PRESETS, ModelFamily, ModelFile, ModelPreset, ModelResolver, ONNX_MODEL_PRESETS,
+    OnnxModelPreset, default_model_dir, find_onnx_preset, find_preset,
 };
 pub use native::{NativeWhisperAdapter, NativeWhisperOptions};
 pub use openai::{OpenAiAsrOptions, OpenAiCompatibleAsrAdapter};
 pub use parakeet_tdt::{ParakeetTdtAdapter, ParakeetTdtOptions};
-pub use select::{SelectedAsr, asr_readiness, select_asr_adapter};
+pub use select::{SelectedAsr, asr_readiness, check_diarization_setting, select_asr_adapter};
 pub use subtitle::{SidecarTranscript, load_sidecar_transcript, parse_srt, parse_vtt};
 pub use vad::{SpeechIsland, VadConfig, detect_speech_islands};
 pub use whisper_cpp::WhisperCppAdapter;

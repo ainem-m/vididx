@@ -1,73 +1,148 @@
-//! ASR / diarization model presets: resolution, local cache lookup, and atomic download.
+//! ASR / diarization model presets: resolution, local cache lookup, and verified download.
 //!
 //! Whisper presets are single GGML files. ONNX presets are directories
-//! (`~/.cache/vidx/models/<preset>/`) that count as cached only once every file is there;
-//! each file is renamed into place after a complete download, so an interrupted run
+//! (`~/.cache/vidx/models/<preset>/`) that count as cached only once every file is there.
+//! Each file is renamed into place after its checksum was verified, so an interrupted run
 //! resumes with the files it is still missing.
 
 use reqwest::Client;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-use vidx_core::VidxError;
+use vidx_core::{VidxError, hash};
 
 /// Default Hugging Face endpoint; `HF_ENDPOINT` overrides it (mirrors, proxies).
 pub const HF_DEFAULT_ENDPOINT: &str = "https://huggingface.co";
+
+/// A Hugging Face repository at a fixed commit. Branches move, and a changed model would
+/// silently change transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelSource {
+    /// `owner/name`
+    pub repo: &'static str,
+    pub revision: &'static str,
+}
+
+impl ModelSource {
+    fn url(&self, endpoint: &str, path: &str) -> String {
+        format!(
+            "{}/{}/resolve/{}/{path}",
+            endpoint.trim_end_matches('/'),
+            self.repo,
+            self.revision
+        )
+    }
+}
+
+const WHISPER_CPP: ModelSource = ModelSource {
+    repo: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+};
+const KOTOBA: ModelSource = ModelSource {
+    repo: "kotoba-tech/kotoba-whisper-v2.0-ggml",
+    revision: "e3a0cf6a62b95911703cfb97d819292e058f12c3",
+};
+const PARAKEET_RS: ModelSource = ModelSource {
+    repo: "altunenes/parakeet-rs",
+    revision: "e1edd6c413893ddcb0f188ef3980c5f25c30897e",
+};
+
+/// One file of a model, as published at the pinned revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFile {
+    pub name: &'static str,
+    pub size: u64,
+    /// Lowercase hex digest.
+    pub sha256: &'static str,
+}
+
+const fn file(name: &'static str, size: u64, sha256: &'static str) -> ModelFile {
+    ModelFile { name, size, sha256 }
+}
+
+impl ModelFile {
+    /// Fast inventory check for model selection and listings. Resolution also checks SHA-256.
+    pub fn is_in(&self, dir: &Path) -> bool {
+        std::fs::metadata(dir.join(self.name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == self.size)
+    }
+
+    fn has_checksum(&self, path: &Path) -> Result<bool, VidxError> {
+        Ok(hash::sha256_file(path)?.trim_start_matches("sha256:") == self.sha256)
+    }
+}
+
+fn total_mb(files: &[ModelFile]) -> u64 {
+    files.iter().map(|file| file.size).sum::<u64>() / 1_000_000
+}
 
 /// A downloadable GGML whisper model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelPreset {
     pub name: &'static str,
-    /// Hugging Face repository (`owner/name`).
-    pub repo: &'static str,
-    pub file_name: &'static str,
-    pub approx_size_mb: u32,
+    pub source: ModelSource,
+    pub file: ModelFile,
 }
 
 impl ModelPreset {
     /// Download URL of this preset under `endpoint`.
     pub fn url(&self, endpoint: &str) -> String {
-        format!(
-            "{}/{}/resolve/main/{}",
-            endpoint.trim_end_matches('/'),
-            self.repo,
-            self.file_name
-        )
+        self.source.url(endpoint, self.file.name)
+    }
+
+    /// Download size in MB.
+    pub fn download_mb(&self) -> u64 {
+        total_mb(&[self.file])
     }
 }
 
 /// Supported presets. `large-v3-turbo-q5_0` is the default: near large-v3 accuracy at
-/// ~550 MB, small enough to sit next to a VLM on an 8 GB GPU.
+/// ~570 MB, small enough to sit next to a VLM on an 8 GB GPU.
 pub const MODEL_PRESETS: &[ModelPreset] = &[
     ModelPreset {
         name: "large-v3-turbo-q5_0",
-        repo: "ggerganov/whisper.cpp",
-        file_name: "ggml-large-v3-turbo-q5_0.bin",
-        approx_size_mb: 547,
+        source: WHISPER_CPP,
+        file: file(
+            "ggml-large-v3-turbo-q5_0.bin",
+            574_041_195,
+            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        ),
     },
     ModelPreset {
         name: "large-v3-turbo",
-        repo: "ggerganov/whisper.cpp",
-        file_name: "ggml-large-v3-turbo.bin",
-        approx_size_mb: 1620,
+        source: WHISPER_CPP,
+        file: file(
+            "ggml-large-v3-turbo.bin",
+            1_624_555_275,
+            "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+        ),
     },
     ModelPreset {
         name: "kotoba-v2.0-q5_0",
-        repo: "kotoba-tech/kotoba-whisper-v2.0-ggml",
-        file_name: "ggml-kotoba-whisper-v2.0-q5_0.bin",
-        approx_size_mb: 513,
+        source: KOTOBA,
+        file: file(
+            "ggml-kotoba-whisper-v2.0-q5_0.bin",
+            537_819_875,
+            "4a3b92192b5d3578ff854a5876213e2e27af0c2d357492c2d14271e82c303658",
+        ),
     },
     ModelPreset {
         name: "small",
-        repo: "ggerganov/whisper.cpp",
-        file_name: "ggml-small.bin",
-        approx_size_mb: 488,
+        source: WHISPER_CPP,
+        file: file(
+            "ggml-small.bin",
+            487_601_967,
+            "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        ),
     },
     ModelPreset {
         name: "base.en",
-        repo: "ggerganov/whisper.cpp",
-        file_name: "ggml-base.en.bin",
-        approx_size_mb: 148,
+        source: WHISPER_CPP,
+        file: file(
+            "ggml-base.en.bin",
+            147_964_211,
+            "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+        ),
     },
 ];
 
@@ -100,85 +175,188 @@ pub struct OnnxModelPreset {
     /// Preset name; also the directory name in the repository and in the local cache.
     pub name: &'static str,
     pub family: ModelFamily,
-    /// Hugging Face repository (`owner/name`).
-    pub repo: &'static str,
-    pub files: &'static [&'static str],
-    pub approx_size_mb: u32,
+    pub source: ModelSource,
+    pub files: &'static [ModelFile],
 }
 
 impl OnnxModelPreset {
     /// Download URL of `file` under `endpoint`.
     pub fn url(&self, endpoint: &str, file: &str) -> String {
-        format!(
-            "{}/{}/resolve/main/{}/{file}",
-            endpoint.trim_end_matches('/'),
-            self.repo,
-            self.name,
-        )
+        self.source.url(endpoint, &format!("{}/{file}", self.name))
+    }
+
+    /// Download size in MB.
+    pub fn download_mb(&self) -> u64 {
+        total_mb(self.files)
     }
 }
-
-const PARAKEET_RS_REPO: &str = "altunenes/parakeet-rs";
 
 /// File name of the Sortformer v3 graph inside the diarization preset.
 pub const DIARIZATION_MODEL_FILE: &str = "nemotron3_diar_v3.onnx";
 
-/// INT8 graphs plus the alignment head. The repository also holds fp32 graphs (7.9 GB for
-/// the 2B encoder); they are left out because the INT8 ones are what fits an 8 GB GPU.
-const COHERE_FILES: &[&str] = &[
-    "encoder_model_quantized.onnx",
-    "encoder_model_quantized.onnx.data",
-    "decoder_model_merged_quantized.onnx",
-    "decoder_model_merged_quantized.onnx.data",
-    "alignment_head.onnx",
-    "alignment_head.onnx_data",
-    "tokenizer.json",
-    "alignment_tokenizer.json",
-];
-
-const TDT_FILES: &[&str] = &[
-    "encoder-model.onnx",
-    "encoder-model.onnx.data",
-    "decoder_joint-model.onnx",
-    "vocab.txt",
-];
-
 /// Supported ONNX presets, in order of preference within a family.
+///
+/// The Cohere ones are the INT8 graphs plus the alignment head. The repository also holds
+/// fp32 graphs (7.9 GB for the 2B encoder); they are left out because the INT8 ones are what
+/// fits an 8 GB GPU.
 pub const ONNX_MODEL_PRESETS: &[OnnxModelPreset] = &[
     OnnxModelPreset {
         name: "cohere-transcribe-2.0",
         family: ModelFamily::Cohere,
-        repo: PARAKEET_RS_REPO,
-        files: COHERE_FILES,
-        approx_size_mb: 3222,
+        source: PARAKEET_RS,
+        files: &[
+            file(
+                "encoder_model_quantized.onnx",
+                8_094_624,
+                "b47800eb05db4347c5dd24b0c62b7ae2fa69b788047957b9a2e478f9adab8726",
+            ),
+            file(
+                "encoder_model_quantized.onnx.data",
+                2_905_942_016,
+                "86ce9cd8d0f5231742d51d7254aa4d9b4e33b5374fca2b02d4c52cdf23d00c84",
+            ),
+            file(
+                "decoder_model_merged_quantized.onnx",
+                770_446,
+                "90a7e0869ae174c2c5df7c73aae802be209889ee7162b2da0fbcedd21c595088",
+            ),
+            file(
+                "decoder_model_merged_quantized.onnx.data",
+                218_206_208,
+                "ec729deef273e55bc3d3876f3c8cafd2c2d56859a2860450f43655a32f434095",
+            ),
+            file(
+                "alignment_head.onnx",
+                74_082,
+                "5ba9aa4c6d426c00ffa63c031790887788f318fcc3cb3e92cf999157f1601a52",
+            ),
+            file(
+                "alignment_head.onnx_data",
+                84_966_868,
+                "87431bb5af0c0f83d740f2b08d12e537616b5338044434568612506a0998ddc1",
+            ),
+            file(
+                "tokenizer.json",
+                1_816_684,
+                "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+            ),
+            file(
+                "alignment_tokenizer.json",
+                1_639_617,
+                "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+            ),
+        ],
     },
     OnnxModelPreset {
         name: "cohere-transcribe-2.0-nano",
         family: ModelFamily::Cohere,
-        repo: PARAKEET_RS_REPO,
-        files: COHERE_FILES,
-        approx_size_mb: 732,
+        source: PARAKEET_RS,
+        files: &[
+            file(
+                "encoder_model_quantized.onnx",
+                4_118_404,
+                "00e1834a4d7e55be457e2bee971c2cb3268f4d21482eb7cdd3a3c6f881318d99",
+            ),
+            file(
+                "encoder_model_quantized.onnx.data",
+                527_570_944,
+                "b2e99e5d39c41d1d6868a8d7cab7f7533538eb72f05e5fd7fe86d12ec02a6272",
+            ),
+            file(
+                "decoder_model_merged_quantized.onnx",
+                404_086,
+                "bc323463b455d7cdfb031a41b288f8c90f2df0587d553aefa3051528805041fc",
+            ),
+            file(
+                "decoder_model_merged_quantized.onnx.data",
+                142_659_584,
+                "41ef98c07d8549598ab5c7cf16699a4673d45f1f0071f8ad0a59cbbb9d1fdab8",
+            ),
+            file(
+                "alignment_head.onnx",
+                74_361,
+                "2e0ae5fdcd9d4516e4e29866170edb0d502ca3e5e93134d139e07db7df48f89a",
+            ),
+            file(
+                "alignment_head.onnx_data",
+                53_794_260,
+                "8f1bc199e70849b6cca9fb3d67347461862bb29b186d1f2465c450a3148c5bf4",
+            ),
+            file(
+                "tokenizer.json",
+                1_816_684,
+                "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+            ),
+            file(
+                "alignment_tokenizer.json",
+                1_639_617,
+                "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+            ),
+        ],
     },
     OnnxModelPreset {
         name: "parakeet-tdt-0.6b-v3",
         family: ModelFamily::ParakeetTdt,
-        repo: PARAKEET_RS_REPO,
-        files: TDT_FILES,
-        approx_size_mb: 2552,
+        source: PARAKEET_RS,
+        files: &[
+            file(
+                "encoder-model.onnx",
+                3_437_572,
+                "8f72233edd8175da74950bbcec59f4fe8405455f6e038cdb2e530c54ab0d46ed",
+            ),
+            file(
+                "encoder-model.onnx.data",
+                2_476_376_064,
+                "40c1f3a0455a376fe906eb6caab976231bf0420df1e4e70929b11fba1410ccbc",
+            ),
+            file(
+                "decoder_joint-model.onnx",
+                72_584_074,
+                "9ce45c12b84c88366e259d51701eb6061bb40a8f3caee486fb7c3fe52ac131ac",
+            ),
+            file(
+                "vocab.txt",
+                93_939,
+                "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            ),
+        ],
     },
     OnnxModelPreset {
         name: "multitalker-tdt-0.6b-v3",
         family: ModelFamily::MultitalkerTdt,
-        repo: PARAKEET_RS_REPO,
-        files: TDT_FILES,
-        approx_size_mb: 2583,
+        source: PARAKEET_RS,
+        files: &[
+            file(
+                "encoder-model.onnx",
+                3_908_774,
+                "5bbad09060ef764e23e747bebe9f79e202d6174ce2b059fd77fdd23841b9e847",
+            ),
+            file(
+                "encoder-model.onnx.data",
+                2_505_949_184,
+                "0964d537682c69c219a40d8bd87b286a5173c43ed9c947e134633f57dff0b419",
+            ),
+            file(
+                "decoder_joint-model.onnx",
+                72_584_074,
+                "9ce45c12b84c88366e259d51701eb6061bb40a8f3caee486fb7c3fe52ac131ac",
+            ),
+            file(
+                "vocab.txt",
+                93_939,
+                "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            ),
+        ],
     },
     OnnxModelPreset {
         name: "nemotron-3-diarization",
         family: ModelFamily::Diarization,
-        repo: PARAKEET_RS_REPO,
-        files: &[DIARIZATION_MODEL_FILE],
-        approx_size_mb: 402,
+        source: PARAKEET_RS,
+        files: &[file(
+            DIARIZATION_MODEL_FILE,
+            402_176_334,
+            "a2abf56eb067fb0799f6f5f998a572e1cbc75da5de215099da0973ff89d1921a",
+        )],
     },
 ];
 
@@ -234,6 +412,34 @@ pub fn classify_model(spec: &str) -> Result<ModelSpec, VidxError> {
     )))
 }
 
+/// The files of a preset and where they belong.
+struct CachedModel {
+    name: &'static str,
+    dir: PathBuf,
+    files: &'static [ModelFile],
+    source: ModelSource,
+    /// Path of the files below the repository root.
+    prefix: String,
+}
+
+impl CachedModel {
+    /// Files that are not there, or not what was published.
+    async fn incomplete_files(&self) -> Result<Vec<ModelFile>, VidxError> {
+        let (dir, files) = (self.dir.clone(), self.files);
+        blocking(move || {
+            let mut incomplete = Vec::new();
+            for file in files {
+                let good = file.is_in(&dir) && file.has_checksum(&dir.join(file.name))?;
+                if !good {
+                    incomplete.push(*file);
+                }
+            }
+            Ok(incomplete)
+        })
+        .await
+    }
+}
+
 /// Resolves model strings to local files, downloading presets when allowed.
 pub struct ModelResolver {
     cache_dir: PathBuf,
@@ -263,7 +469,7 @@ impl ModelResolver {
 
     /// Cached path a preset would occupy.
     pub fn preset_path(&self, preset: &ModelPreset) -> PathBuf {
-        self.cache_dir.join(preset.file_name)
+        self.cache_dir.join(preset.file.name)
     }
 
     /// Cache directory an ONNX preset would occupy.
@@ -274,12 +480,17 @@ impl ModelResolver {
     /// Resolve without touching the network; `None` when the model is not (fully) on disk.
     pub fn locate(&self, spec: &str) -> Result<Option<PathBuf>, VidxError> {
         Ok(match classify_model(spec)? {
-            ModelSpec::Preset(preset) => {
-                Some(self.preset_path(preset)).filter(|path| path.is_file())
-            }
+            ModelSpec::Preset(preset) => preset
+                .file
+                .is_in(&self.cache_dir)
+                .then(|| self.preset_path(preset)),
             ModelSpec::Onnx(preset) => {
                 let dir = self.onnx_preset_dir(preset);
-                missing_files(preset, &dir).is_empty().then_some(dir)
+                preset
+                    .files
+                    .iter()
+                    .all(|file| file.is_in(&dir))
+                    .then_some(dir)
             }
             ModelSpec::Path(path) => path.exists().then_some(path),
         })
@@ -308,37 +519,8 @@ impl ModelResolver {
         Ok(path)
     }
 
-    async fn resolve_onnx(&self, preset: &OnnxModelPreset) -> Result<PathBuf, VidxError> {
-        let dir = self.onnx_preset_dir(preset);
-        let missing = missing_files(preset, &dir);
-        if missing.is_empty() {
-            return Ok(dir);
-        }
-        if !self.allow_download {
-            return Err(VidxError::ToolNotFound(format!(
-                "model '{}' is not fully cached at {} (missing: {}) and asr.auto_download is \
-                 disabled",
-                preset.name,
-                dir.display(),
-                missing.join(", ")
-            )));
-        }
-        eprintln!(
-            "downloading model '{}' (~{} MB, {} of {} files missing) to {}",
-            preset.name,
-            preset.approx_size_mb,
-            missing.len(),
-            preset.files.len(),
-            dir.display()
-        );
-        for file in missing {
-            download_file(&preset.url(&self.endpoint, file), &dir.join(file)).await?;
-        }
-        Ok(dir)
-    }
-
-    /// Resolve to a local model file (or ONNX model directory), downloading a missing
-    /// preset when allowed.
+    /// Verify preset files before use, repairing missing or corrupt files when permitted.
+    /// Explicit paths are user-managed and have no preset checksum.
     pub async fn resolve(&self, spec: &str) -> Result<PathBuf, VidxError> {
         match classify_model(spec)? {
             ModelSpec::Path(path) if path.exists() => Ok(path),
@@ -346,39 +528,109 @@ impl ModelResolver {
                 "model not found: {}",
                 path.display()
             ))),
-            ModelSpec::Onnx(preset) => self.resolve_onnx(preset).await,
-            ModelSpec::Preset(preset) => {
-                let path = self.preset_path(preset);
-                if path.is_file() {
-                    return Ok(path);
-                }
-                if !self.allow_download {
-                    return Err(VidxError::ToolNotFound(format!(
-                        "whisper model '{}' not cached at {} and asr.auto_download is disabled",
-                        preset.name,
-                        path.display()
-                    )));
-                }
-                eprintln!(
-                    "downloading whisper model '{}' (~{} MB) to {}",
-                    preset.name,
-                    preset.approx_size_mb,
-                    path.display()
-                );
-                download_file(&preset.url(&self.endpoint), &path).await?;
-                Ok(path)
-            }
+            ModelSpec::Onnx(preset) => self.complete_onnx(preset).await,
+            ModelSpec::Preset(preset) => self.complete_whisper(preset).await,
         }
+    }
+
+    async fn complete_onnx(&self, preset: &'static OnnxModelPreset) -> Result<PathBuf, VidxError> {
+        let model = CachedModel {
+            name: preset.name,
+            dir: self.onnx_preset_dir(preset),
+            files: preset.files,
+            source: preset.source,
+            prefix: format!("{}/", preset.name),
+        };
+        self.complete(&model).await?;
+        Ok(model.dir)
+    }
+
+    async fn complete_whisper(&self, preset: &'static ModelPreset) -> Result<PathBuf, VidxError> {
+        let model = CachedModel {
+            name: preset.name,
+            dir: self.cache_dir.clone(),
+            files: std::slice::from_ref(&preset.file),
+            source: preset.source,
+            prefix: String::new(),
+        };
+        self.complete(&model).await?;
+        Ok(self.preset_path(preset))
+    }
+
+    /// Download the files of `model` that are missing or damaged.
+    async fn complete(&self, model: &CachedModel) -> Result<(), VidxError> {
+        let incomplete = model.incomplete_files().await?;
+        if incomplete.is_empty() {
+            return Ok(());
+        }
+        if !self.allow_download {
+            return Err(VidxError::ToolNotFound(format!(
+                "model '{}' is not fully cached at {} (missing or damaged: {}) and \
+                 asr.auto_download is disabled",
+                model.name,
+                model.dir.display(),
+                incomplete
+                    .iter()
+                    .map(|file| file.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        let _lock = self.lock(model.name).await?;
+        // Another process may have downloaded them while this one waited for the lock.
+        let incomplete = model.incomplete_files().await?;
+        if incomplete.is_empty() {
+            return Ok(());
+        }
+        eprintln!(
+            "downloading model '{}' (~{} MB, {} of {} files) to {}",
+            model.name,
+            total_mb(&incomplete),
+            incomplete.len(),
+            model.files.len(),
+            model.dir.display()
+        );
+        for file in &incomplete {
+            let path = format!("{}{}", model.prefix, file.name);
+            let url = model.source.url(&self.endpoint, &path);
+            download_file(&url, file, &model.dir).await?;
+        }
+        Ok(())
+    }
+
+    /// Exclusive right to download model `name`, held until the returned file is closed.
+    async fn lock(&self, name: &str) -> Result<std::fs::File, VidxError> {
+        let path = self.cache_dir.join(format!(".{name}.lock"));
+        let name = name.to_string();
+        blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    eprintln!("waiting for another process that is downloading '{name}'");
+                    file.lock()?;
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+            Ok(file)
+        })
+        .await
     }
 }
 
-fn missing_files(preset: &OnnxModelPreset, dir: &Path) -> Vec<&'static str> {
-    preset
-        .files
-        .iter()
-        .copied()
-        .filter(|file| !dir.join(file).is_file())
-        .collect()
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, VidxError> + Send + 'static,
+) -> Result<T, VidxError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| VidxError::Asr(format!("model cache task failed: {e}")))?
 }
 
 fn ensure_diarization_spec(spec: &str) -> Result<(), VidxError> {
@@ -399,29 +651,29 @@ fn diarization_graph(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Download `url` to `dest` atomically via a sibling `.part` file.
+/// Download `url` to `dir` as `file` via a sibling `.part` file.
 ///
-/// A crash or network error never leaves a truncated file at `dest`, so a later run
-/// cannot mistake a partial download for a valid model.
-pub async fn download_file(url: &str, dest: &Path) -> Result<(), VidxError> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+/// The file only appears under its name once size and checksum are right, so neither a broken
+/// transfer nor an error page can be mistaken for a model later.
+async fn download_file(url: &str, file: &ModelFile, dir: &Path) -> Result<(), VidxError> {
+    tokio::fs::create_dir_all(dir).await?;
+    let (output, part) = tempfile::Builder::new()
+        .suffix(".part")
+        .tempfile_in(dir)?
+        .into_parts();
+    stream_to(url, file.size, tokio::fs::File::from_std(output)).await?;
+    let path = part.to_path_buf();
+    let expected = *file;
+    if !blocking(move || expected.has_checksum(&path)).await? {
+        return Err(VidxError::Asr(format!(
+            "model download does not match its published checksum: {url}"
+        )));
     }
-    let part = part_path(dest);
-    let result = stream_to(url, &part).await;
-    match result {
-        Ok(()) => {
-            tokio::fs::rename(&part, dest).await?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(err)
-        }
-    }
+    part.persist(dir.join(file.name)).map_err(|err| err.error)?;
+    Ok(())
 }
 
-async fn stream_to(url: &str, part: &Path) -> Result<(), VidxError> {
+async fn stream_to(url: &str, size: u64, mut out: tokio::fs::File) -> Result<(), VidxError> {
     let client = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
@@ -438,8 +690,6 @@ async fn stream_to(url: &str, part: &Path) -> Result<(), VidxError> {
         )));
     }
 
-    let expected = response.content_length();
-    let mut file = tokio::fs::File::create(part).await?;
     let mut written: u64 = 0;
     let mut next_report: u64 = 0;
     while let Some(chunk) = response
@@ -447,40 +697,35 @@ async fn stream_to(url: &str, part: &Path) -> Result<(), VidxError> {
         .await
         .map_err(|e| VidxError::Asr(format!("model download interrupted: {e}")))?
     {
-        file.write_all(&chunk).await?;
         written += chunk.len() as u64;
-        if let Some(total) = expected.filter(|total| *total > 0)
-            && written >= next_report
-        {
+        if written > size {
+            break;
+        }
+        out.write_all(&chunk).await?;
+        if written >= next_report {
             eprintln!(
                 "  {:>3}% ({} / {} MB)",
-                written * 100 / total,
-                written >> 20,
-                total >> 20
+                written * 100 / size.max(1),
+                written / 1_000_000,
+                size / 1_000_000
             );
-            next_report = written + total / 10;
+            next_report = written + size / 10;
         }
     }
-    file.flush().await?;
-    file.sync_all().await?;
+    out.flush().await?;
+    out.sync_all().await?;
 
-    if let Some(total) = expected
-        && total != written
-    {
+    if written != size {
         return Err(VidxError::Asr(format!(
-            "model download truncated: got {written} of {total} bytes"
+            "model download has the wrong size (expected {size} bytes, got {}): {url}",
+            if written > size {
+                "more".to_string()
+            } else {
+                written.to_string()
+            }
         )));
     }
     Ok(())
-}
-
-fn part_path(dest: &Path) -> PathBuf {
-    let mut name = dest
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".part");
-    dest.with_file_name(name)
 }
 
 /// Expand a leading `~` to the home directory.
@@ -503,25 +748,101 @@ mod tests {
     use super::*;
     use vidx_core::testutil::{MockResponse, MockServer};
 
+    const SOURCE: ModelSource = ModelSource {
+        repo: "owner/models",
+        revision: "c0ffee",
+    };
+    /// Two files holding `first` and `second`.
+    static TINY: OnnxModelPreset = OnnxModelPreset {
+        name: "tiny",
+        family: ModelFamily::ParakeetTdt,
+        source: SOURCE,
+        files: &[
+            file(
+                "encoder.onnx",
+                5,
+                "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e",
+            ),
+            file(
+                "vocab.txt",
+                6,
+                "16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4",
+            ),
+        ],
+    };
+    /// One file holding `first`.
+    static TINY_WHISPER: ModelPreset = ModelPreset {
+        name: "tiny-whisper",
+        source: SOURCE,
+        file: file(
+            "ggml-tiny.bin",
+            5,
+            "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e",
+        ),
+    };
+
+    fn bytes(body: &[u8]) -> MockResponse {
+        MockResponse::bytes(200, body.to_vec())
+    }
+
+    async fn serving(
+        responses: Vec<MockResponse>,
+    ) -> (MockServer, tempfile::TempDir, ModelResolver) {
+        let server = MockServer::start(responses).await;
+        let cache = tempfile::tempdir().unwrap();
+        let resolver =
+            ModelResolver::new(cache.path().to_path_buf(), true).with_endpoint(&server.base_url);
+        (server, cache, resolver)
+    }
+
+    /// File of the published size without its content, which takes no disk space.
+    fn write_sized(dir: &Path, file: &ModelFile) {
+        std::fs::create_dir_all(dir).unwrap();
+        let target = std::fs::File::create(dir.join(file.name)).unwrap();
+        target.set_len(file.size).unwrap();
+    }
+
+    fn visible_files(dir: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| !name.starts_with('.'))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn test_all_required_presets_resolve_to_hf_urls() {
-        for name in [
-            "large-v3-turbo-q5_0",
-            "large-v3-turbo",
-            "kotoba-v2.0-q5_0",
-            "small",
-            "base.en",
-        ] {
-            let preset = find_preset(name).expect(name);
-            let url = preset.url(HF_DEFAULT_ENDPOINT);
-            assert!(url.starts_with("https://huggingface.co/"), "{url}");
-            assert!(url.ends_with(preset.file_name), "{url}");
+    fn test_presets_pin_a_commit_and_a_checksum() {
+        let sources = MODEL_PRESETS.iter().map(|preset| preset.source);
+        for source in sources.chain(ONNX_MODEL_PRESETS.iter().map(|preset| preset.source)) {
+            assert_eq!(source.revision.len(), 40, "{}", source.repo);
+        }
+        let files = MODEL_PRESETS.iter().map(|preset| &preset.file);
+        for file in files.chain(ONNX_MODEL_PRESETS.iter().flat_map(|preset| preset.files)) {
+            assert_eq!(file.sha256.len(), 64, "{}", file.name);
+            assert!(
+                file.sha256
+                    .chars()
+                    .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+            );
+            assert!(file.size > 0);
         }
         assert_eq!(
-            find_preset("kotoba-v2.0-q5_0")
+            find_preset("base.en").unwrap().url("https://hf.example/"),
+            format!(
+                "https://hf.example/ggerganov/whisper.cpp/resolve/{}/ggml-base.en.bin",
+                WHISPER_CPP.revision
+            )
+        );
+        assert_eq!(
+            find_onnx_preset("cohere-transcribe-2.0")
                 .unwrap()
-                .url("https://hf.example/"),
-            "https://hf.example/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin"
+                .url("https://hf.example/", "encoder_model_quantized.onnx.data"),
+            format!(
+                "https://hf.example/altunenes/parakeet-rs/resolve/{}/cohere-transcribe-2.0/encoder_model_quantized.onnx.data",
+                PARAKEET_RS.revision
+            )
         );
     }
 
@@ -547,42 +868,50 @@ mod tests {
         let resolver =
             ModelResolver::new(dir.path().to_path_buf(), false).with_endpoint("http://127.0.0.1:9");
         let cached = dir.path().join("ggml-base.en.bin");
-        std::fs::write(&cached, b"ggml").unwrap();
+        write_sized(dir.path(), &find_preset("base.en").unwrap().file);
 
-        assert_eq!(resolver.resolve("base.en").await.unwrap(), cached);
+        let tiny = dir.path().join(TINY_WHISPER.file.name);
+        std::fs::write(&tiny, b"first").unwrap();
+        assert_eq!(
+            resolver.complete_whisper(&TINY_WHISPER).await.unwrap(),
+            tiny
+        );
         assert_eq!(resolver.locate("base.en").unwrap(), Some(cached));
         assert_eq!(resolver.locate("small").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_rejects_same_size_damage_before_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sized(dir.path(), &find_preset("base.en").unwrap().file);
+        let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
+        let error = resolver.resolve("base.en").await.unwrap_err();
+        assert!(error.to_string().contains("damaged"), "{error}");
     }
 
     #[tokio::test]
     async fn test_resolve_missing_without_download_is_tool_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
-        assert!(matches!(
-            resolver.resolve("small").await,
-            Err(VidxError::ToolNotFound(_))
-        ));
-        assert!(matches!(
-            resolver.resolve("/nonexistent/model.bin").await,
-            Err(VidxError::ToolNotFound(_))
-        ));
+        for spec in ["small", "/nonexistent/model.bin"] {
+            assert!(matches!(
+                resolver.resolve(spec).await,
+                Err(VidxError::ToolNotFound(_))
+            ));
+        }
     }
 
     #[tokio::test]
-    async fn test_resolve_downloads_preset_atomically() {
-        let payload = b"GGML-model-bytes".repeat(1000);
-        let server = MockServer::start(vec![MockResponse::bytes(200, payload.clone())]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let resolver =
-            ModelResolver::new(dir.path().to_path_buf(), true).with_endpoint(&server.base_url);
+    async fn test_whisper_preset_is_downloaded_from_its_revision() {
+        let (server, cache, resolver) = serving(vec![bytes(b"first")]).await;
 
-        let path = resolver.resolve("base.en").await.unwrap();
+        let path = resolver.complete_whisper(&TINY_WHISPER).await.unwrap();
 
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-        assert!(!part_path(&path).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(visible_files(cache.path()), ["ggml-tiny.bin"]);
         assert_eq!(
             server.requests()[0].path,
-            "/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+            "/owner/models/resolve/c0ffee/ggml-tiny.bin"
         );
     }
 
@@ -596,17 +925,11 @@ mod tests {
                 preset
                     .files
                     .iter()
-                    .filter(|f| f.starts_with("encoder") || f.starts_with("decoder"))
-                    .all(|f| f.contains("_quantized")),
+                    .filter(|f| f.name.starts_with("encoder") || f.name.starts_with("decoder"))
+                    .all(|f| f.name.contains("_quantized")),
                 "fp32 graph listed in {name}"
             );
         }
-        assert_eq!(
-            find_onnx_preset("cohere-transcribe-2.0")
-                .unwrap()
-                .url("https://hf.example/", "encoder_model_quantized.onnx.data"),
-            "https://hf.example/altunenes/parakeet-rs/resolve/main/cohere-transcribe-2.0/encoder_model_quantized.onnx.data"
-        );
     }
 
     #[test]
@@ -626,95 +949,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_downloads_every_onnx_file_into_preset_dir() {
-        let server = MockServer::start(vec![MockResponse::bytes(200, b"onnx".to_vec())]).await;
-        let cache = tempfile::tempdir().unwrap();
-        let resolver =
-            ModelResolver::new(cache.path().to_path_buf(), true).with_endpoint(&server.base_url);
+    async fn test_every_onnx_file_is_downloaded_once_into_the_preset_dir() {
+        let (server, cache, resolver) = serving(vec![bytes(b"first"), bytes(b"second")]).await;
 
-        let dir = resolver
-            .resolve("cohere-transcribe-2.0-nano")
-            .await
-            .unwrap();
+        let dir = resolver.complete_onnx(&TINY).await.unwrap();
 
-        assert_eq!(dir, cache.path().join("cohere-transcribe-2.0-nano"));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), COHERE_FILES.len());
+        assert_eq!(dir, cache.path().join("tiny"));
+        assert_eq!(visible_files(&dir), ["encoder.onnx", "vocab.txt"]);
         let requested = server
             .requests()
             .into_iter()
             .map(|request| request.path)
             .collect::<Vec<_>>();
-        let expected = COHERE_FILES
-            .iter()
-            .map(|file| {
-                format!("/altunenes/parakeet-rs/resolve/main/cohere-transcribe-2.0-nano/{file}")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(requested, expected);
+        assert_eq!(
+            requested,
+            [
+                "/owner/models/resolve/c0ffee/tiny/encoder.onnx",
+                "/owner/models/resolve/c0ffee/tiny/vocab.txt"
+            ]
+        );
 
-        // Fully cached: no further requests.
-        resolver
-            .resolve("cohere-transcribe-2.0-nano")
-            .await
-            .unwrap();
-        assert_eq!(server.requests().len(), COHERE_FILES.len());
+        resolver.complete_onnx(&TINY).await.unwrap();
+        assert_eq!(server.requests().len(), 2, "fully cached");
     }
 
     #[tokio::test]
-    async fn test_interrupted_onnx_download_is_not_cached_and_resumes_missing_files() {
-        let server = MockServer::start(vec![
-            MockResponse::bytes(200, b"first".to_vec()),
+    async fn test_interrupted_onnx_download_resumes_with_missing_files() {
+        let (server, cache, resolver) = serving(vec![
+            bytes(b"first"),
             MockResponse::bytes(503, b"busy".to_vec()),
-            MockResponse::bytes(200, b"rest".to_vec()),
+            bytes(b"second"),
         ])
         .await;
-        let cache = tempfile::tempdir().unwrap();
-        let resolver =
+
+        assert!(resolver.complete_onnx(&TINY).await.is_err());
+        let dir = cache.path().join("tiny");
+        assert_eq!(visible_files(&dir), ["encoder.onnx"]);
+
+        resolver.complete_onnx(&TINY).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("vocab.txt")).unwrap(), b"second");
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_wrong_payloads_are_refused_and_leave_nothing_behind() {
+        for (payload, problem) in [
+            (bytes(b""), "wrong size"),
+            (bytes(b"<html>Sign in</html>"), "wrong size"),
+            (bytes(b"fjrst"), "checksum"),
+            (MockResponse::bytes(404, b"first".to_vec()), "404"),
+        ] {
+            let (_server, cache, resolver) = serving(vec![payload]).await;
+
+            let error = resolver.complete_whisper(&TINY_WHISPER).await.unwrap_err();
+
+            assert!(error.to_string().contains(problem), "{error}");
+            assert!(visible_files(cache.path()).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_damaged_cache_entries_are_downloaded_again() {
+        let (server, cache, resolver) = serving(vec![bytes(b"first")]).await;
+        let path = cache.path().join("ggml-tiny.bin");
+
+        // An empty file is noticed on every run.
+        std::fs::write(&path, b"").unwrap();
+        resolver.complete_whisper(&TINY_WHISPER).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        std::fs::write(&path, b"fjrst").unwrap();
+        resolver.complete_whisper(&TINY_WHISPER).await.unwrap();
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
+
+    #[tokio::test]
+    async fn test_download_uses_its_own_temporary_file() {
+        let (_server, cache, resolver) = serving(vec![bytes(b"first")]).await;
+        let other = cache.path().join("ggml-tiny.bin.part");
+        std::fs::write(&other, b"other").unwrap();
+        resolver.complete_whisper(&TINY_WHISPER).await.unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_downloads_of_a_model_wait_for_each_other() {
+        let slow = bytes(b"first").with_delay(std::time::Duration::from_millis(200));
+        let (server, cache, resolver) = serving(vec![slow, bytes(b"second")]).await;
+        let other =
             ModelResolver::new(cache.path().to_path_buf(), true).with_endpoint(&server.base_url);
-        let spec = "parakeet-tdt-0.6b-v3";
 
-        assert!(resolver.resolve(spec).await.is_err());
-        assert_eq!(resolver.locate(spec).unwrap(), None);
-        let dir = cache.path().join(spec);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let (first, second) =
+            tokio::join!(resolver.complete_onnx(&TINY), other.complete_onnx(&TINY));
 
-        assert_eq!(resolver.resolve(spec).await.unwrap(), dir);
-        assert_eq!(std::fs::read(dir.join(TDT_FILES[0])).unwrap(), b"first");
-        assert_eq!(std::fs::read(dir.join(TDT_FILES[1])).unwrap(), b"rest");
-        assert_eq!(server.requests().len(), 2 + TDT_FILES.len() - 1);
-        assert_eq!(resolver.locate(spec).unwrap(), Some(dir));
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(server.requests().len(), 2, "each file is fetched once");
     }
 
     #[tokio::test]
     async fn test_incomplete_onnx_dir_without_download_names_missing_files() {
         let cache = tempfile::tempdir().unwrap();
-        let dir = cache.path().join("parakeet-tdt-0.6b-v3");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("vocab.txt"), b"x").unwrap();
+        let dir = cache.path().join(TINY.name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("vocab.txt"), b"second").unwrap();
         let resolver = ModelResolver::new(cache.path().to_path_buf(), false);
 
-        let err = resolver.resolve("parakeet-tdt-0.6b-v3").await.unwrap_err();
+        let err = resolver.complete_onnx(&TINY).await.unwrap_err();
 
         assert!(matches!(err, VidxError::ToolNotFound(_)));
         let message = err.to_string();
-        assert!(message.contains("encoder-model.onnx.data"), "{message}");
+        assert!(message.contains("encoder.onnx"), "{message}");
         assert!(!message.contains("vocab.txt"), "{message}");
     }
 
     #[tokio::test]
     async fn test_resolve_diarization_model_from_preset_file_and_wrong_family() {
-        let server = MockServer::start(vec![MockResponse::bytes(200, b"onnx".to_vec())]).await;
         let cache = tempfile::tempdir().unwrap();
-        let resolver =
-            ModelResolver::new(cache.path().to_path_buf(), true).with_endpoint(&server.base_url);
-        let preset = "nemotron-3-diarization";
-        assert_eq!(resolver.locate_diarization_model(preset).unwrap(), None);
+        let resolver = ModelResolver::new(cache.path().to_path_buf(), false);
+        let preset = find_onnx_preset("nemotron-3-diarization").unwrap();
+        assert_eq!(
+            resolver.locate_diarization_model(preset.name).unwrap(),
+            None
+        );
+        write_sized(&cache.path().join(preset.name), &preset.files[0]);
 
-        let graph = resolver.resolve_diarization_model(preset).await.unwrap();
+        let graph = resolver
+            .locate_diarization_model(preset.name)
+            .unwrap()
+            .unwrap();
 
         assert_eq!(
             graph,
-            cache.path().join(preset).join(DIARIZATION_MODEL_FILE)
+            cache.path().join(preset.name).join(DIARIZATION_MODEL_FILE)
         );
         let as_path = graph.to_string_lossy().to_string();
         assert_eq!(
@@ -725,18 +1092,5 @@ mod tests {
             resolver.resolve_diarization_model("small").await,
             Err(VidxError::Config(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn test_failed_download_leaves_no_partial_files() {
-        let server = MockServer::start(vec![MockResponse::bytes(404, b"missing".to_vec())]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("ggml-small.bin");
-
-        let result = download_file(&format!("{}/x", server.base_url), &dest).await;
-
-        assert!(result.is_err());
-        assert!(!dest.exists());
-        assert!(!part_path(&dest).exists());
     }
 }

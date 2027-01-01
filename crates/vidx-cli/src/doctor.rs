@@ -353,6 +353,13 @@ mod tests {
         assert_eq!(json["env"][0]["target"], "ANTHROPIC_API_KEY");
     }
 
+    /// File of the published size, which is what makes the preset count as cached.
+    fn cache_small(cache: &Path) {
+        let file = vidx_asr::find_preset("small").unwrap().file;
+        let target = std::fs::File::create(cache.join(file.name)).unwrap();
+        target.set_len(file.size).unwrap();
+    }
+
     #[tokio::test]
     async fn test_check_transcription_depends_on_cache_and_download_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -364,7 +371,7 @@ mod tests {
         assert!(!check.ok && check.required);
         assert!(check.detail.contains("vidx models pull"));
 
-        std::fs::write(dir.path().join("ggml-small.bin"), b"x").unwrap();
+        cache_small(dir.path());
         let cached = check_transcription(&config, dir.path()).await;
         assert!(cached.ok && cached.detail.contains("small"));
     }
@@ -372,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_transcription_rejects_an_unrelated_cached_model() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ggml-small.bin"), b"x").unwrap();
+        cache_small(dir.path());
         let mut config = Config::default();
         config.asr.adapter = AsrAdapterKind::Cohere;
         config.asr.auto_download = false;

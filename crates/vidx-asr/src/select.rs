@@ -247,7 +247,28 @@ async fn select_with_resolver(
     }
 }
 
+/// Reject Multitalker without diarization: it decodes one stream per speaker, and the
+/// diarization model is what tells it who speaks when.
+pub fn check_diarization_setting(config: &AsrConfig) -> Result<(), VidxError> {
+    let multitalker = match config.adapter {
+        AsrAdapterKind::MultitalkerTdt => true,
+        AsrAdapterKind::Auto => {
+            matches!(model_family(&config.model), Ok(ModelFamily::MultitalkerTdt))
+        }
+        _ => false,
+    };
+    if multitalker && !config.diarize {
+        return Err(VidxError::Config(
+            "multitalker_tdt cannot run without speaker diarization; remove --no-diarize (or \
+             asr.diarize = false), or use parakeet_tdt instead"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn plan(config: &AsrConfig, resolver: &ModelResolver) -> Result<Plan, VidxError> {
+    check_diarization_setting(config)?;
     match config.adapter {
         AsrAdapterKind::Cohere => plan_explicit(ModelFamily::Cohere, config),
         AsrAdapterKind::ParakeetTdt => plan_explicit(ModelFamily::ParakeetTdt, config),
@@ -525,20 +546,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_auto_prefers_cached_native_model() {
+    async fn test_auto_selects_native_whisper_for_a_local_model_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ggml-base.en.bin"), b"x").unwrap();
+        let model = dir.path().join("my-model.bin");
+        std::fs::write(&model, b"fixture").unwrap();
         let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
-
-        let selected = select_with_resolver(
-            &config(AsrAdapterKind::Auto),
-            &SecretsConfig::default(),
-            &resolver,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(selected.kind, AsrAdapterKind::NativeWhisper);
+        let mut config = config(AsrAdapterKind::Auto);
+        config.model = model.to_string_lossy().into_owned();
+        assert_eq!(
+            select(&config, &resolver).await.unwrap(),
+            AsrAdapterKind::NativeWhisper
+        );
     }
 
     #[tokio::test]
@@ -582,17 +600,19 @@ mod tests {
         ));
     }
 
-    /// Create empty files so that `preset` counts as cached.
+    /// Create files of the right size, without content, so that `preset` counts as cached.
     fn cache_preset(cache: &Path, preset: &str) {
-        let Some(onnx) = crate::models::find_onnx_preset(preset) else {
-            let file = crate::models::find_preset(preset).unwrap().file_name;
-            std::fs::write(cache.join(file), b"x").unwrap();
-            return;
+        let (dir, files) = match crate::models::find_onnx_preset(preset) {
+            Some(onnx) => (cache.join(preset), onnx.files),
+            None => {
+                let whisper = crate::models::find_preset(preset).unwrap();
+                (cache.to_path_buf(), std::slice::from_ref(&whisper.file))
+            }
         };
-        let dir = cache.join(preset);
         std::fs::create_dir_all(&dir).unwrap();
-        for file in onnx.files {
-            std::fs::write(dir.join(file), b"x").unwrap();
+        for file in files {
+            let target = std::fs::File::create(dir.join(file.name)).unwrap();
+            target.set_len(file.size).unwrap();
         }
     }
 
@@ -605,6 +625,14 @@ mod tests {
             .map(|selected| selected.kind)
     }
 
+    // Sparse files stand in for the inventory only. Loading a preset requires real weights.
+    async fn planned_model(config: &AsrConfig, resolver: &ModelResolver) -> String {
+        let Plan::InProcess { model, .. } = plan(config, resolver).await.unwrap() else {
+            panic!("expected an in-process model");
+        };
+        model
+    }
+
     #[tokio::test]
     async fn test_auto_prefers_cached_engines_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -613,28 +641,13 @@ mod tests {
         config.model = AsrConfig::default().model;
         config.language = "en".to_string();
 
-        cache_preset(dir.path(), "base.en");
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::NativeWhisper
-        );
-        cache_preset(dir.path(), "parakeet-tdt-0.6b-v3");
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::ParakeetTdt
-        );
-        cache_preset(dir.path(), "cohere-transcribe-2.0");
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::Cohere
-        );
+        for name in ["base.en", "parakeet-tdt-0.6b-v3", "cohere-transcribe-2.0"] {
+            cache_preset(dir.path(), name);
+            assert_eq!(planned_model(&config, &resolver).await, name);
+        }
 
-        // A cached model the user asked for beats the built-in order.
         config.model = "base.en".to_string();
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::NativeWhisper
-        );
+        assert_eq!(planned_model(&config, &resolver).await, "base.en");
     }
 
     #[tokio::test]
@@ -648,19 +661,16 @@ mod tests {
 
         config.language = "ja".to_string();
         assert!(matches!(
-            select(&config, &resolver).await,
+            plan(&config, &resolver).await,
             Err(VidxError::ToolNotFound(_))
         ));
 
         cache_preset(dir.path(), "small");
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::NativeWhisper
-        );
+        assert_eq!(planned_model(&config, &resolver).await, "small");
         config.language = "sv-SE".to_string();
         assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::ParakeetTdt
+            planned_model(&config, &resolver).await,
+            "parakeet-tdt-0.6b-v3"
         );
     }
 
@@ -676,37 +686,26 @@ mod tests {
         config.model = AsrConfig::default().model;
         config.auto_download = true;
 
-        assert_eq!(
-            select(&config, &resolver).await.unwrap(),
-            AsrAdapterKind::Cohere
-        );
+        // The mock cannot serve the real weights; what matters is which model is fetched.
+        let error = select(&config, &resolver).await.unwrap_err();
+        assert!(error.to_string().contains("wrong size"), "{error}");
         let requests = server.requests();
-        assert_eq!(requests.len(), 8);
-        assert!(
-            requests
-                .iter()
-                .all(|r| r.path.contains("/cohere-transcribe-2.0-nano/"))
-        );
+        assert!(requests[0].path.contains("/cohere-transcribe-2.0-nano/"));
     }
 
     #[tokio::test]
     async fn test_explicit_adapter_replaces_model_of_another_engine() {
         let dir = tempfile::tempdir().unwrap();
         let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
-        cache_preset(dir.path(), "large-v3-turbo-q5_0");
-        cache_preset(dir.path(), "cohere-transcribe-2.0-nano");
-
         let mut native = config(AsrAdapterKind::NativeWhisper);
         native.model = AsrConfig::default().model;
         assert_eq!(
-            select(&native, &resolver).await.unwrap(),
-            AsrAdapterKind::NativeWhisper
+            planned_model(&native, &resolver).await,
+            "large-v3-turbo-q5_0"
         );
         assert_eq!(
-            select(&config(AsrAdapterKind::Cohere), &resolver)
-                .await
-                .unwrap(),
-            AsrAdapterKind::Cohere
+            planned_model(&config(AsrAdapterKind::Cohere), &resolver).await,
+            "cohere-transcribe-2.0-nano"
         );
     }
 
@@ -714,14 +713,22 @@ mod tests {
     async fn test_multitalker_needs_its_diarization_model() {
         let dir = tempfile::tempdir().unwrap();
         let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
-        cache_preset(dir.path(), "multitalker-tdt-0.6b-v3");
-        let config = config(AsrAdapterKind::MultitalkerTdt);
-
+        let mut config = config(AsrAdapterKind::MultitalkerTdt);
+        for file in [
+            "vocab.txt",
+            "encoder-model.onnx",
+            "decoder_joint-model.onnx",
+        ] {
+            std::fs::write(dir.path().join(file), b"fixture").unwrap();
+        }
+        config.model = dir.path().to_string_lossy().into_owned();
+        let graph = dir.path().join("diarization.onnx");
+        config.diarize_model = graph.to_string_lossy().into_owned();
         assert!(matches!(
             select(&config, &resolver).await,
             Err(VidxError::ToolNotFound(_))
         ));
-        cache_preset(dir.path(), "nemotron-3-diarization");
+        std::fs::write(graph, b"fixture").unwrap();
         assert_eq!(
             select(&config, &resolver).await.unwrap(),
             AsrAdapterKind::MultitalkerTdt
@@ -740,7 +747,10 @@ mod tests {
         mode.transcript_mode = "tidy".to_string();
         let mut role = config(AsrAdapterKind::Auto);
         role.model = "nemotron-3-diarization".to_string();
-        for invalid in [tdt, mode, role] {
+        let mut multitalker = config(AsrAdapterKind::Auto);
+        multitalker.model = "multitalker-tdt-0.6b-v3".to_string();
+        multitalker.diarize = false;
+        for invalid in [tdt, mode, role, multitalker] {
             assert!(matches!(
                 select(&invalid, &resolver).await,
                 Err(VidxError::Config(_))
@@ -795,7 +805,13 @@ mod tests {
     #[tokio::test]
     async fn test_readiness_agrees_with_selection() {
         let dir = tempfile::tempdir().unwrap();
-        cache_preset(dir.path(), "parakeet-tdt-0.6b-v3");
+        for file in [
+            "vocab.txt",
+            "encoder-model.onnx",
+            "decoder_joint-model.onnx",
+        ] {
+            std::fs::write(dir.path().join(file), b"fixture").unwrap();
+        }
         let resolver = ModelResolver::new(dir.path().to_path_buf(), false);
         for adapter in [
             AsrAdapterKind::Auto,
@@ -805,6 +821,7 @@ mod tests {
         ] {
             for language in ["auto", "en", "ja"] {
                 let mut config = config(adapter);
+                config.model = dir.path().to_string_lossy().into_owned();
                 config.language = language.to_string();
                 assert_eq!(
                     readiness(&config, dir.path()).await.is_ok(),

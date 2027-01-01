@@ -17,8 +17,10 @@ pub fn sha256_str(s: &str) -> String {
 
 /// Compute SHA-256 hash of a file and return as "sha256:<hex>" format.
 pub fn sha256_file(path: &Path) -> Result<String, VidxError> {
-    let data = std::fs::read(path)?;
-    Ok(sha256_bytes(&data))
+    let mut hasher = Sha256::new();
+    // Videos and models can be larger than memory.
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 #[cfg(test)]
