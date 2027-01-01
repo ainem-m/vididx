@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use crate::artifacts::relative_message;
 use crate::manifest::Manifest;
 use vidx_core::{Config, TimeRange};
 
@@ -18,6 +19,22 @@ pub struct JobContext {
     pub cue_timestamps: Vec<f64>,
     pub viewing_intent: Option<String>,
     pub manifest: Arc<Mutex<Manifest>>,
+    /// Recompute stages even when a cached artifact is valid.
+    pub force: bool,
+    /// First stage to run; earlier ones are loaded from their artifacts.
+    pub from_stage: Option<usize>,
+    /// Last stage to run; final outputs are only written when the last stage is reached.
+    pub to_stage: Option<usize>,
+}
+
+impl JobContext {
+    /// `warnings` as they may be stored in artifacts: without the output directory's location.
+    pub(crate) fn storable(&self, warnings: Vec<String>) -> Vec<String> {
+        warnings
+            .iter()
+            .map(|warning| relative_message(&self.out_dir, warning))
+            .collect()
+    }
 }
 
 /// Error type for stage execution.
@@ -126,6 +143,9 @@ mod tests {
             cue_timestamps: Vec::new(),
             viewing_intent: None,
             manifest: Arc::new(Mutex::new(manifest)),
+            force: false,
+            from_stage: None,
+            to_stage: None,
         };
 
         let input = DummyInput { value: 21 };

@@ -78,13 +78,7 @@ fn parse_subtitle_blocks(input: &str) -> Result<TranscriptTimeline, VidxError> {
             continue;
         }
 
-        segments.push(TranscriptSegment {
-            start_sec,
-            end_sec,
-            text,
-            speaker: None,
-            confidence: None,
-        });
+        segments.push(TranscriptSegment::new(start_sec, end_sec, text));
     }
 
     Ok(TranscriptTimeline { segments })

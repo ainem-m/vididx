@@ -4,12 +4,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# GPU backends for the in-process whisper.cpp engine. Metal is enabled automatically
+# on macOS; pick one of these for NVIDIA (cuda / vulkan) or Apple Neural Engine (coreml).
+cuda = ["whisper-rs/cuda", "parakeet-rs/cuda"]
+vulkan = ["whisper-rs/vulkan"]
+coreml = ["whisper-rs/coreml"]
+
 [dependencies]
 vidx-core = { path = "../vidx-core" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 dirs = "6"
+hound = "3.5"
+reqwest = { version = "0.12", features = ["json", "multipart"] }
+whisper-rs = "0.16"
+parakeet-rs = { version = "0.6", features = ["cohere", "sortformer", "multitalker"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+parakeet-rs = { version = "0.6", features = ["coreml"] }
 
 [dev-dependencies]
 tempfile = "3"
+vidx-core = { path = "../vidx-core", features = ["test-util"] }
