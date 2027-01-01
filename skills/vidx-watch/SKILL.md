@@ -24,12 +24,20 @@ Use this skill when an agent needs to inspect a local video file with `vidx` and
 
 3. Read the artifacts printed by the command:
 
-   - `report.md` for source metadata, transcript source, warnings, frame stats, frame paths, transcript, and chunk list.
+   - `report.md` for source metadata, warnings, grounded steps (what was said next to the screen that shows it), frames, transcript, and chunk list.
    - `<video_id>.md` for chunk-oriented Markdown.
    - `<video_id>.chunks.jsonl` for retrieval records and processing metadata.
-   - `images/<video_id>/` for extracted frames referenced by `report.md`.
+   - `images/<video_id>/gen_<hash>/` for extracted frames. Image paths in all outputs are relative to the output directory.
 
-4. If the report says coverage is sparse, rerun with `--start`, `--end`, and optional `--timestamps` around the relevant moment.
+4. If the report says coverage is sparse, rerun with `--start`, `--end`, and optional `--timestamps` around the relevant moment. Finished stages are cached, so reruns are cheap.
+
+5. To show the result to a person, run `vidx serve <OUT_DIR> --open` or point them to `<OUT_DIR>/viewer.html`.
+
+## Useful options
+
+- `--codex` sends the transcript and selected screenshots to OpenAI for better titles, segmentation, and captions. Ask before using it on private recordings.
+- `--no-diarize` skips speaker labels; `--asr` / `--model` choose the speech engine.
+- The first run may download about 1.1 GB of speech models; `vidx doctor` shows what is cached.
 
 ## Examples
 

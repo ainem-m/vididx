@@ -168,14 +168,14 @@ cargo fmt -- --check
 | T-08 | vidx-media: フレーム抽出 | 2: メディア層 | ✅ 完了 |
 | T-09 | vidx-asr: adapter + whisper_cpp | 3: ASR/Vision層 | ✅ 完了 |
 | T-10 | vidx-vision: dHash + tesseract | 3: ASR/Vision層 | ✅ 完了 |
-| T-11 | vidx-vision: Claude VLM caption | 3: ASR/Vision層 | ⚠️ タスク定義なし / コードのみ |
+| T-11 | vidx-vision: VLM caption (Claude / Codex / Ollama 他) | 3: ASR/Vision層 | ✅ 完了(タスク定義なし) |
 | T-12 | vidx-segment: 粗分割(coarse) | 4: 分割層 | ✅ 完了 |
 | T-13 | vidx-llm: LLM クライアント | 4: 分割層 | ✅ 完了 |
-| T-14 | vidx-segment: 意味分割(semantic) | 4: 分割層 | ⚠️ 部分実装 |
+| T-14 | vidx-segment: 意味分割(semantic) | 4: 分割層 | ✅ 完了 |
 | T-15 | vidx-segment: 正規化(normalize) | 4: 分割層 | ✅ 完了 |
-| T-16 | Stage6: フレーム抽出・選別 | 5: パイプライン統合 | ⚠️ 部分実装 |
-| T-17 | Stage7: OCR / VLM | 5: パイプライン統合 | ❌ 未着手 |
-| T-18 | Stage8: 注釈生成 | 5: パイプライン統合 | ⚠️ 部分実装 |
+| T-16 | Stage5: フレーム抽出・選別 | 5: パイプライン統合 | ✅ 完了 |
+| T-17 | Stage5 / 10: OCR / VLM | 5: パイプライン統合 | ✅ 完了 |
+| T-18 | Stage9: 注釈生成 | 5: パイプライン統合 | ✅ 完了 |
 | T-19 | vidx-output: JSONL / Markdown | 6: 出力層 | ✅ 完了 |
-| T-20 | vidx-pipeline: runner | 6: 出力層 | ⚠️ 部分実装 |
-| T-21 | vidx-cli: バイナリ | 6: 出力層 | ⚠️ 部分実装 |
+| T-20 | vidx-pipeline: runner | 6: 出力層 | ✅ 完了 |
+| T-21 | vidx-cli: バイナリ | 6: 出力層 | ⚠️ 部分実装(起動時 pre-flight check は未実装、`vidx doctor` のみ) |
