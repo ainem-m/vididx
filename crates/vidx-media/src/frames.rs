@@ -30,7 +30,8 @@ impl Default for FrameExtractOptions {
 
 /// Extract frames from a video at specified timestamps, with bounded concurrency.
 ///
-/// Returned paths are in the same order as `seconds`.
+/// Returned paths are in the same order as `seconds`. In a fresh output directory, a
+/// missing file means the seek went past the last video frame.
 pub async fn extract_frames(
     ffmpeg_path: &str,
     mp4_path: &Path,
@@ -98,12 +99,18 @@ async fn extract_single_frame(
         .arg("-frames:v")
         .arg("1")
         .arg("-vf")
-        .arg(scale_filter(options.max_width.max(16)))
+        // With no frame after the seek, ffmpeg 8 may otherwise try to open MJPEG
+        // with limited-range YUV and fail before it can report a clean EOF.
+        .arg(format!(
+            "{},format=pix_fmts=yuvj420p|yuvj422p|yuvj444p",
+            scale_filter(options.max_width.max(16))
+        ))
         .arg("-q:v")
         .arg(options.jpeg_qscale.clamp(2, 31).to_string())
         .arg("-y")
         .arg(output_path)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| VidxError::Media(format!("ffmpeg frame extraction failed: {}", e)))?;
@@ -208,5 +215,39 @@ mod tests {
             i += 2 + len;
         }
         None
+    }
+
+    #[tokio::test]
+    async fn test_time_after_the_last_frame_yields_no_file_instead_of_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("short.mp4");
+        let encoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=s=64x64:r=10:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=duration=5"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if matches!(&encoded, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("skipped: install ffmpeg to encode the test video");
+            return;
+        }
+        assert!(
+            encoded.unwrap().success(),
+            "ffmpeg failed to encode the test video"
+        );
+
+        let files = extract_frames(
+            "ffmpeg",
+            &video,
+            &[0.5, 4.0],
+            &dir.path().join("frames"),
+            &FrameExtractOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(files[0].is_file());
+        assert!(!files[1].exists());
     }
 }

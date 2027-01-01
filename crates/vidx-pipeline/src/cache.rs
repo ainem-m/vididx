@@ -39,7 +39,7 @@ pub(crate) const CAPTION: usize = 10;
 pub(crate) const GROUND: usize = 11;
 
 /// Bump when a stage's artifact format or algorithm changes, so old artifacts are redone.
-const CACHE_REVISION: u32 = 2;
+const CACHE_REVISION: u32 = 3;
 
 /// Earlier stages whose artifacts each stage is made from.
 const UPSTREAM: [&[usize]; STAGES.len()] = [
@@ -175,13 +175,7 @@ where
     let path = ctx.out_dir.join(format!("{name}.json"));
     let scope = scope_hash(ctx, index).await?;
     let upstream = upstream_hash(&*ctx.manifest.lock().await, index)?;
-    let input_hash = hash::sha256_str(&serde_json::to_string(&(
-        CACHE_REVISION,
-        name,
-        &scope,
-        &upstream,
-        inputs,
-    ))?);
+    let input_hash = hash::sha256_str(&serde_json::to_string(&(name, &scope, &upstream, inputs))?);
     let before_from = ctx.from_stage.is_some_and(|from| index < from);
 
     let reusable = {
@@ -324,11 +318,13 @@ fn mark_stale_dependents(manifest: &mut Manifest, index: usize) -> Result<(), Vi
 }
 
 /// Stages up to scene detection always cover the whole source, so they survive a change of
-/// `--start` / `--end` / `--timestamps`.
+/// `--start` / `--end` / `--timestamps`. Include the revision here so even `--from`, which
+/// ignores changes to settings, cannot reload results from an incompatible algorithm.
 async fn scope_hash(ctx: &JobContext, index: usize) -> Result<String, VidxError> {
     let source_hash = ctx.manifest.lock().await.source_hash.clone();
     let focus = (index >= FRAMES).then_some((&ctx.time_range, &ctx.cue_timestamps));
     Ok(hash::sha256_str(&serde_json::to_string(&(
+        CACHE_REVISION,
         source_hash,
         &ctx.video_id,
         focus,
@@ -484,6 +480,22 @@ mod tests {
         .err()
         .expect("no artifact for this range");
         assert!(error.to_string().contains("--from needs a finished"));
+    }
+
+    #[tokio::test]
+    async fn test_from_rejects_results_made_before_timeline_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(&dir);
+        produce(&ctx, AUDIO, 1).await.unwrap();
+        // Version 2 scoped audio by source, video id, and a null focus.
+        let mut manifest = ctx.manifest.lock().await;
+        let old_scope = serde_json::to_string(&(&manifest.source_hash, &ctx.video_id, ())).unwrap();
+        manifest.stages.get_mut(STAGES[AUDIO]).unwrap().scope_hash = hash::sha256_str(&old_scope);
+        drop(manifest);
+
+        ctx.from_stage = Some(ASR);
+        let error = produce(&ctx, AUDIO, 1).await.unwrap_err();
+        assert!(error.to_string().contains("stage1_audio"), "{error}");
     }
 
     #[tokio::test]

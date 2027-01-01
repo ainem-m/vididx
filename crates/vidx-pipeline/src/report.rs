@@ -105,7 +105,7 @@ fn push_summary(lines: &mut Vec<String>, ctx: &JobContext, inputs: &ReportInputs
             selection.capped_count
         ),
         format!(
-            "- Cue frames: {} pinned, {} dropped outside range",
+            "- Cue frames: {} pinned, {} dropped (outside the range or after the last frame)",
             selection.pinned_count, selection.dropped_cue_count
         ),
         format!(
@@ -446,7 +446,7 @@ mod tests {
             "# vidx report: test_video",
             "- Viewing intent: find the UI break",
             "- Frames: 2 selected from 5 candidates (2 deduped, 1 capped)",
-            "- Cue frames: 1 pinned, 0 dropped outside range",
+            "- Cue frames: 1 pinned, 0 dropped (outside the range or after the last frame)",
             "- Processing path: degraded",
             "- Transcript source: sidecar_srt",
             "- Transcript source path: `/tmp/test.srt`",

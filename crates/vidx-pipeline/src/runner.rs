@@ -1,11 +1,12 @@
 //! Runs all stages in order and writes the output files.
 
+use std::path::Path;
 use vidx_asr::{load_sidecar_transcript, speaker_turns};
 use vidx_core::{CoarseSegment, MediaProbe, VidxError};
 use vidx_media::{detect_scene_changes, detect_silence, extract_audio, probe};
 use vidx_output::{
-    OutputIndex, VIEWER_FILE, ViewerData, write_chunks_jsonl, write_index, write_markdown,
-    write_viewer,
+    OutputIndex, REPORT_FILE, VIEWER_FILE, ViewerData, markdown_file_name, write_chunks_jsonl,
+    write_index, write_markdown, write_viewer,
 };
 use vidx_segment::{BoundarySignals, coarse_segment, normalize, split_wordless_segments};
 
@@ -83,19 +84,21 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         return Ok(());
     }
 
+    let mut signal_warnings = Vec::new();
     let silences = run_stage(&ctx, SILENCE, media.has_audio, |_| true, async {
-        let intervals = if media.has_audio {
+        if !media.has_audio {
+            return Ok(StageOutput::done(Vec::new()));
+        }
+        boundary_signal(
             detect_silence(
                 ffmpeg,
                 &ctx.source_path,
                 SILENCE_THRESHOLD_DB,
                 SILENCE_MIN_SEC,
             )
-            .await?
-        } else {
-            Vec::new()
-        };
-        Ok(StageOutput::done(intervals))
+            .await,
+            &mut signal_warnings,
+        )
     })
     .await?
     .value;
@@ -110,12 +113,13 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         (media.has_video, scene_threshold),
         |_| true,
         async {
-            let changes = if media.has_video {
-                detect_scene_changes(ffmpeg, &ctx.source_path, scene_threshold as f32).await?
-            } else {
-                Vec::new()
-            };
-            Ok(StageOutput::done(changes))
+            if !media.has_video {
+                return Ok(StageOutput::done(Vec::new()));
+            }
+            boundary_signal(
+                detect_scene_changes(ffmpeg, &ctx.source_path, scene_threshold as f32).await,
+                &mut signal_warnings,
+            )
         },
     )
     .await?
@@ -147,7 +151,8 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         frame_inputs,
         |stage: &FrameStageArtifact| frames_are_intact(stage, &ctx.out_dir),
         async {
-            let mut stage = select_frames(&ctx, range, &scenes, media.has_video).await?;
+            let mut stage =
+                select_frames(&ctx, range, &scenes, media.has_video.then_some(media.fps)).await?;
             run_ocr(&ctx, &mut stage).await;
             Ok(StageOutput {
                 // A failed scan may succeed next time; a missing video stream will not appear.
@@ -341,9 +346,10 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         },
     );
 
-    let warnings = frame_stage
-        .ocr_warnings()
+    let warnings = ctx
+        .storable(signal_warnings)
         .into_iter()
+        .chain(frame_stage.ocr_warnings())
         .chain(semantic.warnings)
         .chain(annotated.warnings)
         .chain(captions.warnings)
@@ -371,25 +377,28 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
         total_chunks: chunks.len(),
         total_duration_sec: media.duration_sec,
         chunks_file: format!("{}.chunks.jsonl", ctx.video_id),
-        markdown_file: format!("{}.md", ctx.video_id),
-        report_file: Some("report.md".to_string()),
+        markdown_file: markdown_file_name(&ctx.video_id),
+        report_file: Some(REPORT_FILE.to_string()),
         viewer_file: Some(VIEWER_FILE.to_string()),
     };
-    write_chunks_jsonl(&chunks, &ctx.out_dir.join(&index.chunks_file))?;
-    write_markdown(
-        &chunks,
-        &ctx.video_id,
-        &ctx.out_dir.join(&index.markdown_file),
-    )?;
-    std::fs::write(ctx.out_dir.join("report.md"), report)?;
-    write_viewer(
-        &ViewerData::new(&ctx.video_id, media.duration_sec, &source_path, chunks),
-        &ctx.out_dir,
-    )?;
-    write_index(
-        &index,
-        &ctx.out_dir.join(format!("{}.index.json", ctx.video_id)),
-    )?;
+    let index_file = format!("{}.index.json", ctx.video_id);
+    let outputs = [
+        index.chunks_file.as_str(),
+        &index.markdown_file,
+        REPORT_FILE,
+        VIEWER_FILE,
+        &index_file,
+    ];
+    publish(&ctx.out_dir, &outputs, |dir| {
+        write_chunks_jsonl(&chunks, &dir.join(&index.chunks_file))?;
+        write_markdown(&chunks, &ctx.video_id, &dir.join(&index.markdown_file))?;
+        std::fs::write(dir.join(REPORT_FILE), report)?;
+        write_viewer(
+            &ViewerData::new(&ctx.video_id, media.duration_sec, &source_path, chunks),
+            dir,
+        )?;
+        write_index(&index, &dir.join(&index_file))
+    })?;
     // Only now does nothing refer to the images of earlier runs any more.
     if let Err(err) = prune_generations(&ctx.out_dir, &ctx.video_id, &frame_stage.frames) {
         eprintln!("warning: could not delete the images of earlier runs: {err}");
@@ -397,10 +406,64 @@ pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
     Ok(())
 }
 
+/// Write `files` with `write` into a staging directory, then move them to `out_dir`.
+///
+/// Running out of disk space or being interrupted while writing leaves the previous results
+/// as they were, and no file is ever seen half written.
+fn publish(
+    out_dir: &Path,
+    files: &[&str],
+    write: impl FnOnce(&Path) -> Result<(), VidxError>,
+) -> Result<(), VidxError> {
+    let staging = tempfile::Builder::new()
+        .prefix(".publish-")
+        .tempdir_in(out_dir)?;
+    write(staging.path())?;
+    // Catch collisions before replacing even the first file. Each rename stays on
+    // one filesystem, with the index last so it never names an unfinished file.
+    for file in files {
+        let target = out_dir.join(file);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(VidxError::Config(format!(
+                    "not a regular output file: {}",
+                    target.display()
+                )));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    for file in files {
+        std::fs::rename(staging.path().join(file), out_dir.join(file))?;
+    }
+    Ok(())
+}
+
+/// Result of a stage that only suggests chunk boundaries: the video can be processed without
+/// it, but the failure is reported and retried.
+fn boundary_signal<T>(
+    detected: Result<Vec<T>, VidxError>,
+    warnings: &mut Vec<String>,
+) -> Result<StageOutput<Vec<T>>, VidxError> {
+    match detected {
+        Ok(value) => Ok(StageOutput::done(value)),
+        Err(VidxError::Media(problem)) => {
+            eprintln!("warning: {problem}; continuing without it");
+            warnings.push(problem);
+            Ok(StageOutput {
+                value: Vec::new(),
+                degraded: true,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Transcribe and label speakers. Both models are gone when this returns.
 async fn transcribe(
     ctx: &JobContext,
-    audio_path: &std::path::Path,
+    audio_path: &Path,
     has_audio: bool,
 ) -> Result<TranscriptStageArtifact, VidxError> {
     // Part of the key, so that adding or editing a subtitle file takes effect.
@@ -459,7 +522,6 @@ fn clip_segments(segments: Vec<CoarseSegment>, range: ProcessingRange) -> Vec<Co
 mod tests {
     use super::*;
     use crate::testing::{job_context, offline_config};
-    use std::path::Path;
     use std::process::Command;
     use vidx_core::{Chunk, FrameDetail, TimeRange};
     use vidx_output::read_chunks_jsonl;
@@ -476,16 +538,22 @@ mod tests {
             .args(["-filter_complex", "[0][1][2]concat=n=3:v=1[v]"])
             .args(["-map", "[v]", "-map", "3:a", "-pix_fmt", "yuv420p"])
             .arg(&video)
-            .status()
-            .ok()?;
+            .status();
+        if matches!(&status, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        assert!(
+            status.unwrap().success(),
+            "ffmpeg failed to encode the test video"
+        );
         std::fs::write(
             dir.join("clip.srt"),
             "1\n00:00:01,000 --> 00:00:05,000\nまず、この画面を見てください。\n\n\
              2\n00:00:07,000 --> 00:00:10,000\nここで保存ボタンをクリックします。\n\n\
              3\n00:00:17,000 --> 00:00:23,900\nFinally, the result appears here.\n",
         )
-        .ok()?;
-        status.success().then_some(video)
+        .unwrap();
+        Some(video)
     }
 
     fn context(dir: &Path, video: std::path::PathBuf) -> JobContext {
@@ -844,8 +912,11 @@ mod tests {
         let ffmpeg = dir.path().join("ffmpeg-without-scan");
         std::fs::write(
             &ffmpeg,
-            "#!/bin/sh\ncase \"$*\" in *rawvideo*) echo 'no scan' >&2; exit 1 ;; esac\n\
-             exec ffmpeg \"$@\"\n",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *rawvideo*) head -c {} /dev/zero; echo 'incomplete scan' >&2; exit 1 ;; esac\n\
+                 exec ffmpeg \"$@\"\n",
+                vidx_media::visual_scan::SCAN_WIDTH * vidx_media::visual_scan::SCAN_HEIGHT
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -861,6 +932,7 @@ mod tests {
         assert!(text.contains("- Processing path: degraded"), "{text}");
         assert!(text.contains("- Degraded stages: stage5_frames"), "{text}");
         assert!(text.contains("settle-frame scan failed"), "{text}");
+        assert!(text.contains("incomplete scan"), "{text}");
 
         // Nothing but the cause of the failure changed, and that is not part of the key.
         ctx.config.media.ffmpeg_path = working;
@@ -869,5 +941,201 @@ mod tests {
         let text = report(&ctx);
         assert!(text.contains("- Processing path: primary"), "{text}");
         assert!(text.contains("- Engine: settle_scan"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_video_named_report_keeps_its_chunk_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        ctx.video_id = "Report".to_string();
+
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(ctx.out_dir.join(name)).unwrap();
+        let index: OutputIndex = serde_json::from_str(&read("Report.index.json")).unwrap();
+        assert!(read(&index.markdown_file).starts_with("# Video Analysis: Report"));
+        assert!(read("report.md").contains("- Processing path:"));
+    }
+
+    #[test]
+    fn test_publication_preserves_unrelated_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join(".publish");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("keep"), "mine").unwrap();
+        publish(dir.path(), &["a"], |staging| {
+            std::fs::write(staging.join("a"), "new")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(other.join("keep")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn test_publication_leaves_old_outputs_if_a_later_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a");
+        std::fs::write(&first, "previous").unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let result = publish(dir.path(), &["a", "b"], |staging| {
+            std::fs::write(staging.join("a"), "new")?;
+            std::fs::write(staging.join("b"), "new")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(first).unwrap(), b"previous");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_outputs_are_replaced_as_whole_files() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let names = [
+            "test_video.chunks.jsonl",
+            "test_video.md",
+            "report.md",
+            "viewer.html",
+            "test_video.index.json",
+        ];
+        let before = names.map(|name| {
+            let path = ctx.out_dir.join(name);
+            (
+                std::fs::read(&path).unwrap(),
+                std::fs::File::open(path).unwrap(),
+            )
+        });
+
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:05,000\nedited subtitle\n",
+        )
+        .unwrap();
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        // Whoever is still reading the previous files sees them unchanged and complete.
+        for (content, mut file) in before {
+            let mut now = Vec::new();
+            file.read_to_end(&mut now).unwrap();
+            assert!(now == content);
+        }
+        assert!(!std::fs::read_dir(&ctx.out_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".publish")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_detection_degrades_the_run_and_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        let broken = dir.path().join("ffmpeg");
+        std::fs::write(
+            &broken,
+            "#!/bin/sh\ncase \"$*\" in *silencedetect*|*showinfo*) echo 'broken stream' >&2; exit 1 ;; esac\n\
+             exec ffmpeg \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.config.media.ffmpeg_path = broken.to_string_lossy().to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let report = || std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report().contains("- Processing path: degraded"));
+        assert!(report().contains("stage3_silence") && report().contains("stage4_scene"));
+        assert!(report().contains("broken stream"));
+
+        ctx.config.media.ffmpeg_path = "ffmpeg".to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report.contains("- Processing path: primary"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_end_cue_reports_the_replacement_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: needs ffmpeg to encode a 10 fps sample");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        ctx.config.frames.detail = FrameDetail::Transcript;
+        ctx.cue_timestamps = vec![23.8, 24.0];
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let stage: FrameStageArtifact =
+            serde_json::from_slice(&std::fs::read(ctx.out_dir.join("stage5_frames.json")).unwrap())
+                .unwrap();
+        let times = stage
+            .frames
+            .iter()
+            .map(|frame| frame.at_sec)
+            .collect::<Vec<_>>();
+        assert_eq!(times, [23.8, 23.9]);
+        assert!(stage.selection.fallback);
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report.contains("Processing path: degraded"), "{report}");
+        assert!(
+            report.contains("no frame at 24.000s, used 23.900s"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sound_that_outlasts_the_picture_does_not_stop_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("clip.mp4");
+        let encoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=10:d=4"])
+            .args(["-f", "lavfi", "-i", "sine=duration=40"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if matches!(&encoded, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("skipped: install ffmpeg to encode the test video");
+            return;
+        }
+        assert!(
+            encoded.unwrap().success(),
+            "ffmpeg failed to encode the test video"
+        );
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:03,000\nOpen the menu.\n",
+        )
+        .unwrap();
+        let mut ctx = context(dir.path(), video);
+        ctx.cue_timestamps = vec![2.0, 30.0];
+
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        assert!(chunks(&ctx)[0].modality_flags.has_visual);
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(
+            report.contains("- Cue frames: 1 pinned, 1 dropped"),
+            "{report}"
+        );
     }
 }

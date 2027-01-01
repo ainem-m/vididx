@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use vidx_core::{Config, FrameDetail};
 use vidx_media::probe;
+use vidx_output::{REPORT_FILE, markdown_file_name};
 use vidx_pipeline::{Manifest, STAGES};
 
 mod doctor;
@@ -157,8 +158,11 @@ async fn watch_command(source: &str, question: Option<String>, run: RunArgs) -> 
     }
 
     let (out_dir, id) = (&output.out_dir, &output.video_id);
-    println!("Report: {}", out_dir.join("report.md").display());
-    println!("Markdown: {}", out_dir.join(format!("{id}.md")).display());
+    println!("Report: {}", out_dir.join(REPORT_FILE).display());
+    println!(
+        "Markdown: {}",
+        out_dir.join(markdown_file_name(id)).display()
+    );
     println!(
         "Chunks: {}",
         out_dir.join(format!("{id}.chunks.jsonl")).display()

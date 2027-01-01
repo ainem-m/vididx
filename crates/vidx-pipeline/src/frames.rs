@@ -27,6 +27,8 @@ const MIN_KEYFRAME_RATE: f64 = 1.0 / 20.0;
 const EFFICIENT_SCAN_FPS: f64 = 1.0;
 /// Seeking closer to the end than this may yield no frame.
 const END_MARGIN_SEC: f64 = 0.5;
+/// Automatic requests closer together than this show the same screen.
+const MIN_REQUEST_GAP_SEC: f64 = 0.25;
 const SCAN_END_MARGIN_SEC: f64 = 0.1;
 
 #[derive(Debug, Clone)]
@@ -74,23 +76,25 @@ pub(crate) async fn select_frames(
     ctx: &JobContext,
     range: ProcessingRange,
     scenes: &[SceneChange],
-    has_video: bool,
+    video_fps: Option<f64>,
 ) -> Result<FrameStageArtifact, VidxError> {
     let detail = ctx.config.frames.detail;
     let budget = ctx
         .config
         .frames
         .frame_budget_for_duration(range.duration_sec());
-    if !has_video {
-        return Ok(no_frames(
+    let Some(fps) = video_fps else {
+        let mut stage = no_frames(
             detail,
             "none",
             range,
             budget,
             true,
             "video stream not available",
-        ));
-    }
+        );
+        stage.selection.dropped_cue_count = ctx.cue_timestamps.len();
+        return Ok(stage);
+    };
     if detail == FrameDetail::Transcript && ctx.cue_timestamps.is_empty() {
         return Ok(no_frames(
             detail,
@@ -102,9 +106,15 @@ pub(crate) async fn select_frames(
         ));
     }
 
-    let plan = plan_frames(ctx, range, scenes).await?;
+    let mut plan = plan_frames(ctx, range, scenes).await?;
     let staged = StagedFrames::create(&ctx.out_dir, &ctx.video_id)?;
-    let candidates = extract_candidates(ctx, &plan.requests, &staged.staging).await?;
+    let candidates = extract_candidates(ctx, &mut plan, range, fps, staged.staging.path()).await?;
+    let extracted_cues = candidates
+        .iter()
+        .filter(|candidate| candidate.kind == FrameKind::TimestampCue)
+        .count();
+    plan.dropped_cue_count += plan.pinned_count - extracted_cues;
+    plan.pinned_count = extracted_cues;
     let limits = SelectionLimits {
         // Pinned cues are an explicit request and may exceed the budget.
         max_frames: budget.map(|max_frames| max_frames.max(plan.pinned_count)),
@@ -139,19 +149,20 @@ struct StagedFrames {
     /// `images/<video_id>` below the output directory, with `/` on every platform.
     parent: String,
     out_dir: PathBuf,
-    staging: PathBuf,
+    staging: tempfile::TempDir,
 }
 
 impl StagedFrames {
     fn create(out_dir: &Path, video_id: &str) -> Result<Self, VidxError> {
-        let staged = Self {
+        let images = out_dir.join("images");
+        std::fs::create_dir_all(&images)?;
+        Ok(Self {
             parent: frames_dir(video_id),
             out_dir: out_dir.to_path_buf(),
-            staging: out_dir.join(format!("images/.{video_id}.staging")),
-        };
-        staged.discard();
-        std::fs::create_dir_all(&staged.staging)?;
-        Ok(staged)
+            staging: tempfile::Builder::new()
+                .prefix(".frames-")
+                .tempdir_in(images)?,
+        })
     }
 
     /// Move the staged frames, whose paths are bare file names, to their generation and fill
@@ -161,7 +172,7 @@ impl StagedFrames {
             return Ok(());
         }
         for frame in frames.iter_mut() {
-            frame.image_hash = hash::sha256_file(&self.staging.join(&frame.path))?;
+            frame.image_hash = hash::sha256_file(&self.staging.path().join(&frame.path))?;
         }
         let generation = format!("{}/{}", self.parent, generation_name(frames)?);
         let published = self.out_dir.join(&generation);
@@ -171,27 +182,17 @@ impl StagedFrames {
             for frame in frames.iter() {
                 let target = published.join(&frame.path);
                 if hash::sha256_file(&target).ok().as_ref() != Some(&frame.image_hash) {
-                    std::fs::rename(self.staging.join(&frame.path), target)?;
+                    std::fs::rename(self.staging.path().join(&frame.path), target)?;
                 }
             }
         } else {
             std::fs::create_dir_all(self.out_dir.join(&self.parent))?;
-            std::fs::rename(&self.staging, &published)?;
+            std::fs::rename(self.staging.path(), &published)?;
         }
         for frame in frames {
             frame.path = format!("{generation}/{}", frame.path);
         }
         Ok(())
-    }
-
-    fn discard(&self) {
-        let _ = std::fs::remove_dir_all(&self.staging);
-    }
-}
-
-impl Drop for StagedFrames {
-    fn drop(&mut self) {
-        self.discard();
     }
 }
 
@@ -486,26 +487,32 @@ fn add_static_anchors(requests: &mut Vec<FrameRequest>, range: ProcessingRange, 
     }
 }
 
-/// Add `--timestamps` cues; returns how many were pinned and how many lie outside the range.
+/// Add `--timestamps` cues at exactly the requested times; returns how many were pinned and
+/// how many lie outside the range.
 fn pin_cues(
     requests: &mut Vec<FrameRequest>,
     range: ProcessingRange,
     cue_timestamps: &[f64],
 ) -> (usize, usize) {
-    let end = safe_end(range);
     let mut dropped = 0;
     for &at_sec in cue_timestamps {
-        if at_sec >= range.start_sec && at_sec <= range.end_sec {
-            push_frame_request(requests, at_sec, FrameKind::TimestampCue, range, end);
-        } else {
+        if at_sec < range.start_sec || at_sec > range.end_sec {
             dropped += 1;
+        } else if let Some(nearby) = requests.iter_mut().find(|request| {
+            request.kind != FrameKind::TimestampCue
+                && (request.at_sec - at_sec).abs() < MIN_REQUEST_GAP_SEC
+        }) {
+            nearby.kind = FrameKind::TimestampCue;
+            nearby.at_sec = at_sec;
+        } else {
+            requests.push(FrameRequest {
+                at_sec,
+                kind: FrameKind::TimestampCue,
+                meta: FrameVisualMeta::default(),
+            });
         }
     }
-    let pinned = requests
-        .iter()
-        .filter(|request| request.kind == FrameKind::TimestampCue)
-        .count();
-    (pinned, dropped)
+    (cue_timestamps.len() - dropped, dropped)
 }
 
 fn safe_end(range: ProcessingRange) -> f64 {
@@ -526,7 +533,7 @@ fn push_frame_request(
     let at_sec = at_sec.clamp(range.start_sec, safe_end);
     if let Some(existing) = requests
         .iter_mut()
-        .find(|request| (request.at_sec - at_sec).abs() < 0.25)
+        .find(|request| (request.at_sec - at_sec).abs() < MIN_REQUEST_GAP_SEC)
     {
         if frame_kind_priority(&kind) > frame_kind_priority(&existing.kind) {
             existing.kind = kind;
@@ -570,29 +577,69 @@ fn coverage_warning(detail: FrameDetail, duration_sec: f64) -> Option<String> {
 
 async fn extract_candidates(
     ctx: &JobContext,
-    requests: &[FrameRequest],
+    plan: &mut FramePlan,
+    range: ProcessingRange,
+    fps: f64,
     image_dir: &Path,
 ) -> Result<Vec<FrameCandidate>, VidxError> {
+    let mut requests = std::mem::take(&mut plan.requests);
+    let options = FrameExtractOptions {
+        max_width: ctx.config.vision.max_width,
+        jpeg_qscale: FRAME_JPEG_QSCALE,
+        concurrency: ctx.config.general.parallelism,
+    };
+    let extract = async |stamps: &[f64], dir: &Path| {
+        extract_frames(
+            &ctx.config.media.ffmpeg_path,
+            &ctx.source_path,
+            stamps,
+            dir,
+            &options,
+        )
+        .await
+    };
     let stamps = requests
         .iter()
         .map(|request| request.at_sec)
         .collect::<Vec<_>>();
-    let files = extract_frames(
-        &ctx.config.media.ffmpeg_path,
-        &ctx.source_path,
-        &stamps,
-        image_dir,
-        &FrameExtractOptions {
-            max_width: ctx.config.vision.max_width,
-            jpeg_qscale: FRAME_JPEG_QSCALE,
-            concurrency: ctx.config.general.parallelism,
-        },
-    )
-    .await?;
-    Ok(files
+    let files = extract(&stamps, image_dir).await?;
+
+    // Only back up if a seek actually reached EOF. Round down to the precision of
+    // ffmpeg's -ss argument so it doesn't skip the last picture at fractional rates.
+    let interval = if fps.is_finite() && fps > 0.0 {
+        1.0 / fps
+    } else {
+        END_MARGIN_SEC
+    };
+    let end = (((range.end_sec - interval) * 1000.0).floor() / 1000.0).max(range.start_sec);
+    let is_cue = |request: &FrameRequest| request.kind == FrameKind::TimestampCue;
+    let after_last_frame = requests
+        .iter()
+        .zip(&files)
+        .position(|(request, file)| is_cue(request) && request.at_sec > end && !file.is_file());
+    let end_is_pinned = requests
+        .iter()
+        .zip(&files)
+        .any(|(request, file)| is_cue(request) && request.at_sec >= end && file.is_file());
+    if let Some(index) = after_last_frame.filter(|_| !end_is_pinned) {
+        let retry_dir = image_dir.join("end");
+        let last = extract(&[end], &retry_dir).await?;
+        if last[0].is_file() {
+            std::fs::rename(&last[0], &files[index])?;
+            let warning = format!("no frame at {:.3}s, used {end:.3}s", requests[index].at_sec);
+            plan.warning = Some(match plan.warning.take() {
+                Some(previous) => format!("{previous}; {warning}"),
+                None => warning,
+            });
+            plan.fallback = true;
+            requests[index].at_sec = end;
+        }
+        std::fs::remove_dir(&retry_dir)?;
+    }
+
+    let mut candidates = files
         .into_iter()
-        .zip(requests)
-        // ffmpeg succeeds without writing a file when it seeks past the last frame.
+        .zip(&requests)
         .filter(|(file, _)| file.is_file())
         .map(|(file, request)| FrameCandidate {
             path: file
@@ -607,7 +654,9 @@ async fn extract_candidates(
             luma_thumb: luma_thumb_from_path(&file).ok(),
             file,
         })
-        .collect())
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.at_sec.total_cmp(&b.at_sec));
+    Ok(candidates)
 }
 
 fn no_frames(
@@ -1133,7 +1182,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn select_in(ctx: &JobContext) -> Result<FrameStageArtifact, VidxError> {
-        select_frames(ctx, range(0.0, 10.0), &[], true).await
+        select_frames(ctx, range(0.0, 10.0), &[], Some(0.0)).await
     }
 
     #[cfg(unix)]
@@ -1193,6 +1242,16 @@ mod tests {
     }
 
     #[test]
+    fn test_staging_does_not_remove_a_preexisting_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("images/.sample.staging");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("keep"), "mine").unwrap();
+        drop(StagedFrames::create(dir.path(), "sample").unwrap());
+        assert_eq!(std::fs::read(other.join("keep")).unwrap(), b"mine");
+    }
+
+    #[test]
     fn test_prune_generations_leaves_foreign_files_alone() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("images/v");
@@ -1232,5 +1291,50 @@ mod tests {
         assert_eq!(names(&parent.join("gen_cccccccccccc")), ["notes.txt"]);
         assert_eq!(names(&parent.join("gen_mine")), ["frame_000.jpg"]);
         prune_generations(dir.path(), "no such video", &[]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_no_video_stream_reports_all_requested_cues_as_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = cue_job(dir.path(), "exit 1");
+        let stage = select_frames(&ctx, range(0.0, 10.0), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(stage.selection.dropped_cue_count, 2);
+        assert_eq!(stage.selection.pinned_count, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pinned_cues_keep_their_exact_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = cue_job(dir.path(), &writes("same"));
+        ctx.cue_timestamps = vec![1.0, 1.2, 9.8];
+
+        let stage = select_in(&ctx).await.unwrap();
+
+        assert_eq!(times(&stage), [1.0, 1.2, 9.8]);
+        assert_eq!(stage.selection.pinned_count, 3);
+        assert_eq!(stage.selection.dropped_cue_count, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cues_after_the_last_frame_share_it_and_are_counted_as_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "case \"$*\" in *' 9.950 '*|*' 10.000 '*) exit 0 ;; esac\n{}",
+            writes("image")
+        );
+        let mut ctx = cue_job(dir.path(), &body);
+        ctx.cue_timestamps = vec![1.0, 9.95, 10.0, 12.0];
+
+        let stage = select_in(&ctx).await.unwrap();
+
+        assert_eq!(times(&stage), [1.0, 9.5]);
+        assert!(frames_are_intact(&stage, &ctx.out_dir));
+        assert_eq!(stage.selection.pinned_count, 2);
+        assert_eq!(stage.selection.dropped_cue_count, 2);
     }
 }

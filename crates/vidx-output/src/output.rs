@@ -4,6 +4,20 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use vidx_core::{Chunk, VidxError};
 
+/// Processing report, next to the results of every video.
+pub const REPORT_FILE: &str = "report.md";
+
+/// Name of the chunk document of `video_id`, which must not replace [`REPORT_FILE`]. File
+/// systems may ignore case.
+pub fn markdown_file_name(video_id: &str) -> String {
+    let name = format!("{video_id}.md");
+    if name.eq_ignore_ascii_case(REPORT_FILE) {
+        format!("{video_id}.chunks.md")
+    } else {
+        name
+    }
+}
+
 /// Entry point to the files of one processed video.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OutputIndex {

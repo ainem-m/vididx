@@ -337,8 +337,8 @@ fn parse_timestamps(value: Option<&str>) -> anyhow::Result<Vec<f64>> {
     if timestamps.iter().any(|timestamp| *timestamp < 0.0) {
         anyhow::bail!("--timestamps must be non-negative");
     }
-    timestamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    timestamps.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    timestamps.sort_by(f64::total_cmp);
+    timestamps.dedup();
     Ok(timestamps)
 }
 
@@ -354,6 +354,9 @@ fn parse_time(value: &str) -> anyhow::Result<f64> {
         }
         _ => anyhow::bail!("Cannot parse time value: {value}"),
     };
+    if !seconds.is_finite() {
+        anyhow::bail!("Time must be finite: {value}");
+    }
     Ok(seconds)
 }
 
@@ -505,6 +508,9 @@ mod tests {
     fn test_parse_timestamps_sorts_and_dedupes() {
         let timestamps = parse_timestamps(Some("90,30,30,1:05")).unwrap();
         assert_eq!(timestamps, vec![30.0, 65.0, 90.0]);
+        assert!(parse_timestamps(Some("1,NaN")).is_err());
+        assert!(parse_timestamps(Some("inf")).is_err());
+        assert_eq!(parse_timestamps(Some("1,1.001,1")).unwrap(), [1.0, 1.001]);
     }
 
     #[test]

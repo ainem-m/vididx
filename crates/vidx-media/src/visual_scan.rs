@@ -152,37 +152,59 @@ pub async fn scan_visual_candidates(
     // Drain stderr concurrently so a chatty ffmpeg can never block on a full pipe.
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
+        stderr.read_to_end(&mut buf).await.map(|_| buf)
     });
 
     let mut scanner = VisualScanner::new(options.clone());
     let mut frame = vec![0u8; SCAN_WIDTH * SCAN_HEIGHT];
     let mut index = 0usize;
-    loop {
-        match stdout.read_exact(&mut frame).await {
-            Ok(_) => {
-                scanner.push_frame(options.start_sec + index as f64 / options.scan_fps, &frame);
-                index += 1;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(VidxError::Media(format!("ffmpeg pipe read failed: {e}"))),
+    let leftover = loop {
+        let filled = read_frame(&mut stdout, &mut frame)
+            .await
+            .map_err(|e| VidxError::Media(format!("ffmpeg pipe read failed: {e}")))?;
+        if filled < frame.len() {
+            break filled;
         }
-    }
+        scanner.push_frame(options.start_sec + index as f64 / options.scan_fps, &frame);
+        index += 1;
+    };
 
     let status = child
         .wait()
         .await
         .map_err(|e| VidxError::Media(format!("ffmpeg visual scan did not exit: {e}")))?;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
-    if !status.success() && index == 0 {
+    let stderr_bytes = stderr_task
+        .await
+        .map_err(|e| VidxError::Media(format!("ffmpeg stderr task failed: {e}")))?
+        .map_err(|e| VidxError::Media(format!("ffmpeg stderr read failed: {e}")))?;
+    if !status.success() {
         return Err(VidxError::Media(format!(
-            "ffmpeg visual scan failed: {}",
+            "ffmpeg visual scan failed after {index} frames ({status}): {}",
             String::from_utf8_lossy(&stderr_bytes).trim()
+        )));
+    }
+    if leftover > 0 {
+        return Err(VidxError::Media(format!(
+            "ffmpeg visual scan ended with an incomplete frame after {index} frames"
         )));
     }
 
     Ok(scanner.finish())
+}
+
+/// Fill `frame` and return how much was read; less than its length means end of output.
+async fn read_frame(
+    stdout: &mut (impl AsyncReadExt + Unpin),
+    frame: &mut [u8],
+) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < frame.len() {
+        match stdout.read(&mut frame[filled..]).await? {
+            0 => break,
+            count => filled += count,
+        }
+    }
+    Ok(filled)
 }
 
 /// Per-frame features computed once and reused for change, settle, and dedup logic.
@@ -731,5 +753,34 @@ mod tests {
             "{}",
             settled.at_sec
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_that_breaks_off_is_an_error_not_a_short_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = SCAN_WIDTH * SCAN_HEIGHT;
+        for (name, body, expected) in [
+            (
+                "failing",
+                format!("head -c {frame} /dev/zero; echo broken packet >&2; exit 1"),
+                "broken packet",
+            ),
+            (
+                "truncated",
+                format!("head -c {} /dev/zero", frame + 7),
+                "incomplete frame",
+            ),
+        ] {
+            let ffmpeg = crate::testing::script(dir.path(), name, &body);
+
+            let error =
+                scan_visual_candidates(&ffmpeg, Path::new("a.mp4"), &VisualScanOptions::default())
+                    .await
+                    .unwrap_err();
+
+            assert!(matches!(error, VidxError::Media(_)), "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 }

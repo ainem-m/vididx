@@ -603,31 +603,41 @@ impl OcrAdapter for AppleVisionOcrAdapter {
         let langs = apple_vision_languages(languages).join(",");
         let mut results = Vec::with_capacity(image_paths.len());
         for batch in image_paths.chunks(HELPER_BATCH) {
-            let attempt = || async {
-                output_within(
-                    Command::new(helper).arg("--langs").arg(&langs).args(batch),
-                    self.startup_timeout + HELPER_IMAGE_TIMEOUT * batch.len() as u32,
-                    "Apple Vision",
-                )
-                .await
+            let limit = self.startup_timeout + HELPER_IMAGE_TIMEOUT * batch.len() as u32;
+            let command = || {
+                let mut command = Command::new(helper);
+                command.arg("--langs").arg(&langs).args(batch);
+                command
             };
-            // A hang on a cold start does not repeat in a fresh process, and giving up here
-            // would send the whole batch to a less accurate backend.
-            let output = match attempt().await {
-                Ok(output) => output,
-                Err(_) => attempt().await?,
+            let parse = |output: std::process::Output| {
+                if !output.status.success() {
+                    return Err(VidxError::Vision(format!(
+                        "Apple Vision helper exited with {}: {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
+                parse_helper_output(&String::from_utf8_lossy(&output.stdout), batch)
             };
-            if !output.status.success() {
-                return Err(VidxError::Vision(format!(
-                    "Apple Vision helper exited with {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
-            }
-            results.extend(parse_helper_output(
-                &String::from_utf8_lossy(&output.stdout),
-                batch,
-            )?);
+            // A fresh process can recover from a cold-start hang. Retrying launch
+            // failures or invalid output would just hide the original diagnostic.
+            let parsed = match output_before(&mut command(), limit, "Apple Vision").await? {
+                Some(output) => parse(output)?,
+                None => {
+                    let first = format!(
+                        "Apple Vision first attempt did not answer within {}s",
+                        limit.as_secs_f64()
+                    );
+                    eprintln!("warning: {first}, retrying once");
+                    output_within(&mut command(), limit, "Apple Vision")
+                        .await
+                        .and_then(parse)
+                        .map_err(|error| {
+                            VidxError::Vision(format!("{first}, second attempt: {error}"))
+                        })?
+                }
+            };
+            results.extend(parsed);
         }
         OcrBatch::collect(self.name(), results)
     }
@@ -914,16 +924,27 @@ async fn output_within(
     limit: Duration,
     what: &str,
 ) -> Result<std::process::Output, VidxError> {
+    output_before(command, limit, what).await?.ok_or_else(|| {
+        VidxError::Vision(format!(
+            "{what} did not answer within {}s",
+            limit.as_secs_f64()
+        ))
+    })
+}
+
+/// Like [`output_within`], but `None` if the time ran out.
+async fn output_before(
+    command: &mut Command,
+    limit: Duration,
+    what: &str,
+) -> Result<Option<std::process::Output>, VidxError> {
     let run = command.stdin(Stdio::null()).kill_on_drop(true).output();
-    tokio::time::timeout(limit, run)
-        .await
-        .map_err(|_| {
-            VidxError::Vision(format!(
-                "{what} did not answer within {}s",
-                limit.as_secs_f64()
-            ))
-        })?
-        .map_err(|e| VidxError::Vision(format!("{what} did not run: {e}")))
+    match tokio::time::timeout(limit, run).await {
+        Ok(output) => output
+            .map(Some)
+            .map_err(|e| VidxError::Vision(format!("{what} did not run: {e}"))),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Run `command` with `input` on stdin, killing it after `limit`.
@@ -1245,7 +1266,13 @@ exit(CGImageDestinationFinalize(destination) ? 0 : 1)
             .extract_batch(&[PathBuf::from("a.png")], &["eng"])
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("did not answer within 65s"));
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("first attempt"), "{diagnostic}");
+        assert!(diagnostic.contains("second attempt"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("did not answer within 65s"),
+            "{diagnostic}"
+        );
     }
 
     #[cfg(target_os = "macos")]

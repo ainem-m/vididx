@@ -26,7 +26,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3"
 
 [dev-dependencies]
 vidx-core = { path = "../vidx-core", features = ["test-util"] }
-tempfile = "3"
