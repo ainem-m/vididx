@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
 
 use crate::adapter::AsrAdapter;
+use crate::models::expand_tilde;
 use vidx_core::{TranscriptSegment, TranscriptTimeline, VidxError};
 
 /// Whisper.cpp ASR adapter.
@@ -31,7 +32,7 @@ impl WhisperCppAdapter {
 impl AsrAdapter for WhisperCppAdapter {
     async fn transcribe(&self, wav_path: &Path) -> Result<TranscriptTimeline, VidxError> {
         // Check if binary exists
-        if !is_tool_available(&self.binary_path).await {
+        if !is_whisper_cli_available(&self.binary_path).await {
             return Err(VidxError::ToolNotFound(format!(
                 "whisper-cli not found at: {}",
                 self.binary_path
@@ -63,6 +64,7 @@ impl AsrAdapter for WhisperCppAdapter {
             .arg("-f")
             .arg(wav_path)
             .output()
+            .await
             .map_err(|e| VidxError::Asr(format!("whisper-cli execution failed: {}", e)))?;
 
         if !output.status.success() {
@@ -104,13 +106,7 @@ fn parse_whisper_output(json_str: &str) -> Result<TranscriptTimeline, VidxError>
                 continue;
             }
 
-            segments.push(TranscriptSegment {
-                start_sec,
-                end_sec,
-                text,
-                speaker: None,
-                confidence: None,
-            });
+            segments.push(TranscriptSegment::new(start_sec, end_sec, text));
         }
     } else if let Some(segs) = output.get("transcription").and_then(|r| r.as_array()) {
         for seg in segs {
@@ -137,41 +133,23 @@ fn parse_whisper_output(json_str: &str) -> Result<TranscriptTimeline, VidxError>
                 continue;
             }
 
-            segments.push(TranscriptSegment {
-                start_sec,
-                end_sec,
-                text,
-                speaker: None,
-                confidence: None,
-            });
+            segments.push(TranscriptSegment::new(start_sec, end_sec, text));
         }
     }
 
     Ok(TranscriptTimeline { segments })
 }
 
-async fn is_tool_available(tool_path: &str) -> bool {
+/// Whether the `whisper-cli` binary at `tool_path` runs.
+pub(crate) async fn is_whisper_cli_available(tool_path: &str) -> bool {
     Command::new(tool_path)
         .arg("--help")
-        .output()
-        .map(|o| o.status.success())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map(|status| status.success())
         .unwrap_or(false)
-}
-
-fn expand_tilde(path: &str) -> String {
-    if path == "~" {
-        return dirs::home_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string());
-    }
-
-    if let Some(stripped) = path.strip_prefix("~/") {
-        return dirs::home_dir()
-            .map(|p| p.join(stripped).to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string());
-    }
-
-    path.to_string()
 }
 
 #[cfg(test)]

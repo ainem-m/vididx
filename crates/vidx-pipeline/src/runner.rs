@@ -1,1014 +1,1141 @@
-use chrono::Utc;
-use serde::Serialize;
-use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+//! Runs all stages in order and writes the output files.
 
+use std::path::Path;
+use vidx_asr::{load_sidecar_transcript, speaker_turns};
+use vidx_core::{CoarseSegment, MediaProbe, VidxError};
+use vidx_media::{detect_scene_changes, detect_silence, extract_audio, probe};
+use vidx_output::{
+    OutputIndex, REPORT_FILE, VIEWER_FILE, ViewerData, markdown_file_name, write_chunks_jsonl,
+    write_index, write_markdown, write_viewer,
+};
+use vidx_segment::{BoundarySignals, coarse_segment, normalize, split_wordless_segments};
+
+use crate::artifacts::{
+    AudioStageArtifact, DiarizationStatus, FrameStageArtifact, ProcessingRange,
+    TranscriptStageArtifact, stored_path,
+};
+use crate::assemble::{
+    ChunkInputs, build_chunks, collect_ocr_text, finalize_chunks, frames_in_range,
+};
+use crate::cache::{
+    ANNOTATE, ASR, AUDIO, CAPTION, COARSE, FRAMES, GROUND, NORMALIZE, PROBE, SCENE, SEMANTIC,
+    SILENCE, StageOutput, check_stage_range, mark_degraded, rewrite_artifact, run_stage,
+    stops_after,
+};
+use crate::frames::{frames_are_intact, prune_generations, select_frames};
+use crate::language::{LazyLlm, annotate, segment_semantically};
+use crate::report::{ReportInputs, render_report};
 use crate::stage::JobContext;
-use vidx_asr::{AsrAdapter, WhisperCppAdapter};
-use vidx_core::{
-    AnnotatedChunk, Chunk, ContentType, FrameKind, ImageRef, ModalityFlags, NormalizedChunk,
-    ProcessingMeta, SceneChange, SemanticChunk, SourceJumpRef, TranscriptTimeline, VidxError,
+use crate::transcript::{
+    asr_should_be_retried, filter_transcript_timeline, label_speakers, resolve_transcript_stage,
+    storable,
 };
-use vidx_llm::AnthropicClient;
-use vidx_media::{detect_scene_changes, detect_silence, extract_audio, extract_frames, probe};
-use vidx_output::{OutputIndex, write_index, write_markdown};
-use vidx_segment::{annotate_chunk, coarse_segment, normalize};
-use vidx_vision::{
-    ClaudeVlmAdapter, OcrAdapter, TesseractAdapter, VlmCaptionAdapter, dhash_from_path,
-    hamming_distance,
-};
+use crate::vision::{caption_frames, ground_chunks, run_ocr};
 
-const STAGES: &[&str] = &[
-    "stage0_probe",
-    "stage1_audio",
-    "stage2_asr",
-    "stage3_silence",
-    "stage4_scene",
-    "stage5_frames",
-    "stage6_coarse",
-    "stage7_semantic",
-    "stage8_normalize",
-    "stage9_annotate",
-];
+const SILENCE_THRESHOLD_DB: f32 = -35.0;
+const SILENCE_MIN_SEC: f32 = 0.5;
 
-#[derive(Debug, Serialize)]
-struct FrameArtifact {
-    path: String,
-    at_sec: f64,
-    kind: FrameKind,
-    analyzed: bool,
-    ocr_text: Option<String>,
-    visual_caption: Option<String>,
-}
-
-#[derive(Debug)]
-struct FrameCandidate {
-    path: String,
-    at_sec: f64,
-    kind: FrameKind,
-    dhash: Option<u64>,
-}
-
-/// Run a pipeline for processing a video.
+/// Process a video end to end, reusing the artifacts of earlier runs where still valid.
 pub async fn run_pipeline(ctx: JobContext) -> Result<(), VidxError> {
+    check_stage_range(&ctx)?;
     std::fs::create_dir_all(&ctx.out_dir)?;
+    let config = &ctx.config;
+    let ffmpeg = &config.media.ffmpeg_path;
 
-    let input_hash = {
-        let manifest = ctx.manifest.lock().await;
-        format!("{}:{}", manifest.source_hash, manifest.config_hash)
-    };
-
-    let media_probe = run_stage(&ctx, STAGES[0], &input_hash, async {
-        let result = probe(&ctx.config.media.ffprobe_path, &ctx.source_path).await?;
-        Ok((ctx.out_dir.join("stage0_probe.json"), result))
+    let media: MediaProbe = run_stage(&ctx, PROBE, (), |_| true, async {
+        probe(&config.media.ffprobe_path, &ctx.source_path)
+            .await
+            .map(StageOutput::done)
     })
-    .await?;
+    .await?
+    .value;
+    let range = ProcessingRange::resolve(ctx.time_range, media.duration_sec)?;
+    if stops_after(&ctx, PROBE).await {
+        return Ok(());
+    }
 
     let audio_path = ctx.out_dir.join("audio").join("audio.wav");
-    let stage1_payload = run_stage(&ctx, STAGES[1], &input_hash, async {
-        if media_probe.has_audio {
-            extract_audio(&ctx.config.media.ffmpeg_path, &ctx.source_path, &audio_path).await?;
+    let audio: AudioStageArtifact = run_stage(
+        &ctx,
+        AUDIO,
+        media.has_audio,
+        |artifact: &AudioStageArtifact| {
+            !artifact.extracted || ctx.out_dir.join(&artifact.wav_path).is_file()
+        },
+        async {
+            if media.has_audio {
+                extract_audio(ffmpeg, &ctx.source_path, &audio_path).await?;
+            }
+            Ok(StageOutput::done(AudioStageArtifact {
+                extracted: media.has_audio,
+                wav_path: stored_path(&ctx.out_dir, &audio_path),
+            }))
+        },
+    )
+    .await?
+    .value;
+    let audio_path = ctx.out_dir.join(&audio.wav_path);
+    if stops_after(&ctx, AUDIO).await {
+        return Ok(());
+    }
+
+    let transcript_stage = transcribe(&ctx, &audio_path, media.has_audio).await?;
+    if stops_after(&ctx, ASR).await {
+        return Ok(());
+    }
+
+    let mut signal_warnings = Vec::new();
+    let silences = run_stage(&ctx, SILENCE, media.has_audio, |_| true, async {
+        if !media.has_audio {
+            return Ok(StageOutput::done(Vec::new()));
         }
-
-        #[derive(Serialize)]
-        struct AudioStage {
-            extracted: bool,
-            wav_path: String,
-        }
-
-        Ok((
-            ctx.out_dir.join("stage1_audio.json"),
-            AudioStage {
-                extracted: media_probe.has_audio,
-                wav_path: audio_path.to_string_lossy().to_string(),
-            },
-        ))
-    })
-    .await?;
-    let _ = stage1_payload;
-
-    let transcript = run_stage(&ctx, STAGES[2], &input_hash, async {
-        let timeline = transcribe_or_empty(&ctx, &audio_path, media_probe.has_audio).await;
-        Ok((ctx.out_dir.join("stage2_asr.json"), timeline))
-    })
-    .await?;
-
-    let silence = run_stage(&ctx, STAGES[3], &input_hash, async {
-        let intervals = if media_probe.has_audio {
-            detect_silence(&ctx.config.media.ffmpeg_path, &ctx.source_path, -35.0, 0.5).await?
-        } else {
-            Vec::new()
-        };
-        Ok((ctx.out_dir.join("stage3_silence.json"), intervals))
-    })
-    .await?;
-
-    let scenes = run_stage(&ctx, STAGES[4], &input_hash, async {
-        let changes = if media_probe.has_video {
-            detect_scene_changes(
-                &ctx.config.media.ffmpeg_path,
+        boundary_signal(
+            detect_silence(
+                ffmpeg,
                 &ctx.source_path,
-                ctx.config.frames.scene_change_threshold as f32,
+                SILENCE_THRESHOLD_DB,
+                SILENCE_MIN_SEC,
             )
-            .await?
-        } else {
-            Vec::new()
-        };
-        Ok((ctx.out_dir.join("stage4_scene.json"), changes))
+            .await,
+            &mut signal_warnings,
+        )
     })
-    .await?;
+    .await?
+    .value;
+    if stops_after(&ctx, SILENCE).await {
+        return Ok(());
+    }
 
-    let frame_artifacts = run_stage(&ctx, STAGES[5], &input_hash, async {
-        let frames = if media_probe.has_video {
-            let stamps = select_frame_timestamps(
-                media_probe.duration_sec,
-                &scenes,
-                ctx.config.frames.periodic_interval_sec,
-                ctx.config.frames.max_analyzed_per_chunk.max(8),
-            );
-            let out_dir = ctx.out_dir.join("images").join(&ctx.video_id);
-            let paths = extract_frames(
-                &ctx.config.media.ffmpeg_path,
-                &ctx.source_path,
-                &stamps,
-                &out_dir,
-                85,
+    let scene_threshold = config.frames.scene_change_threshold;
+    let scenes = run_stage(
+        &ctx,
+        SCENE,
+        (media.has_video, scene_threshold),
+        |_| true,
+        async {
+            if !media.has_video {
+                return Ok(StageOutput::done(Vec::new()));
+            }
+            boundary_signal(
+                detect_scene_changes(ffmpeg, &ctx.source_path, scene_threshold as f32).await,
+                &mut signal_warnings,
             )
-            .await?;
-            let candidates = paths
-                .into_iter()
-                .zip(stamps.into_iter())
-                .map(|(path, at_sec)| FrameCandidate {
-                    path: path.to_string_lossy().to_string(),
-                    at_sec,
-                    kind: nearest_frame_kind(at_sec, &scenes),
-                    dhash: dhash_from_path(&path).ok(),
-                })
-                .collect::<Vec<_>>();
+        },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, SCENE).await {
+        return Ok(());
+    }
 
-            dedupe_frame_candidates(candidates, ctx.config.frames.dhash_distance_threshold)
-        } else {
-            Vec::new()
-        };
-        Ok((ctx.out_dir.join("stage5_frames.json"), frames))
-    })
-    .await?;
-
-    let coarse = run_stage(&ctx, STAGES[6], &input_hash, async {
-        let coarse = coarse_segment(
-            media_probe.duration_sec,
-            &transcript,
-            &silence,
-            &scenes,
-            ctx.config.segment.coarse.max_duration_sec,
-            ctx.config.segment.coarse.snap_window_sec,
-        )?;
-        Ok((ctx.out_dir.join("stage6_coarse.json"), coarse))
-    })
-    .await?;
-
-    let semantic = run_stage(&ctx, STAGES[7], &input_hash, async {
-        let semantic = coarse
-            .iter()
-            .flat_map(|segment| {
-                heuristic_semantic_chunks(
-                    segment.start_sec,
-                    segment.end_sec,
-                    &transcript,
-                    ctx.config.segment.semantic.target_min_sec,
-                    ctx.config.segment.semantic.target_max_sec,
-                )
+    let frame_inputs = (
+        media.has_video,
+        &config.frames,
+        (
+            config.vision.scan_fps,
+            config.vision.settle_window_sec,
+            config.vision.dedup_window,
+            config.vision.max_width,
+        ),
+        (
+            config.vision.ocr_adapter,
+            &config.vision.ocr_languages,
+            &config.vision.tesseract_path,
+        ),
+        range,
+        &scenes,
+    );
+    let frame_run = run_stage(
+        &ctx,
+        FRAMES,
+        frame_inputs,
+        |stage: &FrameStageArtifact| frames_are_intact(stage, &ctx.out_dir),
+        async {
+            let mut stage =
+                select_frames(&ctx, range, &scenes, media.has_video.then_some(media.fps)).await?;
+            run_ocr(&ctx, &mut stage).await;
+            Ok(StageOutput {
+                // A failed scan may succeed next time; a missing video stream will not appear.
+                degraded: media.has_video && stage.selection.fallback,
+                value: stage,
             })
-            .collect::<Vec<_>>();
-        Ok((ctx.out_dir.join("stage7_semantic.json"), semantic))
-    })
+        },
+    )
     .await?;
-
-    let normalized = run_stage(&ctx, STAGES[8], &input_hash, async {
-        let normalized = normalize(
-            semantic,
-            ctx.config.segment.semantic.hard_min_sec,
-            ctx.config.segment.semantic.hard_max_sec,
-            &ctx.video_id,
-        );
-        Ok((ctx.out_dir.join("stage8_normalize.json"), normalized))
-    })
-    .await?;
-
-    let frame_artifacts = enrich_frame_artifacts(&ctx, frame_artifacts, &normalized).await;
-
-    let annotated = run_stage(&ctx, STAGES[9], &input_hash, async {
-        let llm_client = anthropic_client_from_env(&ctx);
-        let mut annotated = Vec::with_capacity(normalized.len());
-        for chunk in &normalized {
-            let item = match llm_client.as_ref() {
-                Some(client) => annotate_chunk(client, chunk)
-                    .await
-                    .unwrap_or_else(|_| fallback_annotate(chunk)),
-                None => fallback_annotate(chunk),
-            };
-            annotated.push(item);
+    let mut frame_stage = frame_run.value;
+    if may_update(&ctx, FRAMES) {
+        // OCR may work by now; the frames themselves need not be redone for that.
+        if frame_run.cached && frame_stage.ocr_degraded() {
+            run_ocr(&ctx, &mut frame_stage).await;
+            rewrite_artifact(&ctx, FRAMES, &frame_stage).await?;
         }
-        Ok((ctx.out_dir.join("stage9_annotate.json"), annotated))
-    })
-    .await?;
+        mark_degraded(&ctx, FRAMES, frame_stage.ocr_degraded()).await?;
+    }
+    if stops_after(&ctx, FRAMES).await {
+        return Ok(());
+    }
 
-    let (source_path, source_hash) = {
-        let manifest = ctx.manifest.lock().await;
-        (manifest.source_path.clone(), manifest.source_hash.clone())
+    let transcript =
+        filter_transcript_timeline(&split_wordless_segments(&transcript_stage.timeline), range);
+    let turns = speaker_turns(&transcript.segments);
+    let signals = BoundarySignals {
+        silences: &silences,
+        scene_changes: &scenes,
+        speaker_turns: &turns,
+        visual_transitions: &frame_stage.transitions,
     };
+    let signal_inputs = (&silences, &scenes, &turns, &frame_stage.transitions);
 
+    let coarse: Vec<CoarseSegment> = run_stage(
+        &ctx,
+        COARSE,
+        (&config.segment.coarse, range, &transcript, signal_inputs),
+        |_| true,
+        async {
+            let segments = coarse_segment(
+                media.duration_sec,
+                &transcript,
+                &signals,
+                config.segment.coarse.max_duration_sec,
+                config.segment.coarse.snap_window_sec,
+            )?;
+            Ok(StageOutput::done(clip_segments(segments, range)))
+        },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, COARSE).await {
+        return Ok(());
+    }
+
+    let llm = LazyLlm::default();
+    let semantic = run_stage(
+        &ctx,
+        SEMANTIC,
+        (
+            &config.segment.semantic,
+            &config.llm,
+            &coarse,
+            &transcript,
+            signal_inputs,
+        ),
+        |_| true,
+        async { Ok(segment_semantically(&ctx, &llm, &coarse, &transcript, &signals).await) },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, SEMANTIC).await {
+        return Ok(());
+    }
+
+    let limits = (
+        config.segment.semantic.hard_min_sec,
+        config.segment.semantic.hard_max_sec,
+    );
+    let normalized = run_stage(
+        &ctx,
+        NORMALIZE,
+        (limits, range, &coarse, &semantic.chunks, &transcript),
+        |_| true,
+        async {
+            let chunks = normalize(semantic.chunks.clone(), limits.0, limits.1, &ctx.video_id);
+            Ok(StageOutput::done(finalize_chunks(
+                chunks,
+                &coarse,
+                &transcript,
+                range,
+                &ctx.video_id,
+            )))
+        },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, NORMALIZE).await {
+        return Ok(());
+    }
+
+    let ocr_texts = normalized
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            collect_ocr_text(frames_in_range(
+                &frame_stage.frames,
+                chunk.start_sec,
+                chunk.end_sec,
+                index + 1 == normalized.len(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let annotated = run_stage(
+        &ctx,
+        ANNOTATE,
+        (&config.llm, &ctx.viewing_intent, &normalized, &ocr_texts),
+        |_| true,
+        async { Ok(annotate(&ctx, &llm, &normalized, &ocr_texts).await) },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, ANNOTATE).await {
+        return Ok(());
+    }
+
+    let captions = run_stage(
+        &ctx,
+        CAPTION,
+        (
+            config.vision.vlm_adapter,
+            &config.vision.vlm_base_url,
+            &config.vision.vlm_model,
+            config.vision.vlm_max_per_chunk,
+            &frame_stage.frames,
+            &normalized,
+        ),
+        |_| true,
+        async { Ok(caption_frames(&ctx, &frame_stage.frames, &normalized).await) },
+    )
+    .await?
+    .value;
+    if stops_after(&ctx, CAPTION).await {
+        return Ok(());
+    }
+
+    let grounding = run_stage(
+        &ctx,
+        GROUND,
+        (
+            &frame_stage.frames,
+            &captions.captions,
+            &normalized,
+            &transcript,
+        ),
+        |_| true,
+        async {
+            Ok(StageOutput::done(ground_chunks(
+                &normalized,
+                &transcript,
+                frame_stage.frames.clone(),
+                &captions.captions,
+            )))
+        },
+    )
+    .await?
+    .value;
+
+    let (source_path, source_hash, degraded_stages) = {
+        let manifest = ctx.manifest.lock().await;
+        (
+            manifest.source_path.clone(),
+            manifest.source_hash.clone(),
+            manifest
+                .degraded_stages()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    };
     let chunks = build_chunks(
         &ctx,
-        &source_path,
-        &source_hash,
-        &annotated,
-        &frame_artifacts,
-        media_probe.has_audio,
-    );
-    write_chunks_jsonl(
-        &chunks,
-        &ctx.out_dir.join(format!("{}.chunks.jsonl", ctx.video_id)),
-    )?;
-
-    write_markdown(
-        &annotated,
-        &ctx.video_id,
-        &ctx.out_dir.join(format!("{}.md", ctx.video_id)),
-    )
-    .await?;
-
-    write_index(
-        &OutputIndex {
-            video_id: ctx.video_id.clone(),
-            total_chunks: chunks.len(),
-            total_duration_sec: media_probe.duration_sec,
-            chunks_file: format!("{}.chunks.jsonl", ctx.video_id),
-            markdown_file: format!("{}.md", ctx.video_id),
+        &ChunkInputs {
+            source_path: &source_path,
+            source_hash: &source_hash,
+            annotated: &annotated.chunks,
+            semantic: &semantic.chunks,
+            grounding: &grounding,
+            transcript_stage: &transcript_stage,
+            transcript: &transcript,
+            vlm_adapter: &captions.adapter,
         },
-        &ctx.out_dir.join(format!("{}.index.json", ctx.video_id)),
-    )
-    .await?;
+    );
 
-    let manifest_path = ctx.out_dir.join("manifest.json");
-    let manifest = ctx.manifest.lock().await;
-    manifest.save(&manifest_path).map_err(stage_error_to_vidx)?;
+    let warnings = ctx
+        .storable(signal_warnings)
+        .into_iter()
+        .chain(frame_stage.ocr_warnings())
+        .chain(semantic.warnings)
+        .chain(annotated.warnings)
+        .chain(captions.warnings)
+        .collect::<Vec<_>>();
+    let report = render_report(
+        &ctx,
+        &ReportInputs {
+            duration_sec: media.duration_sec,
+            range,
+            frame_stage: &frame_stage,
+            frames: &grounding.frames,
+            transcript_stage: &transcript_stage,
+            transcript: &transcript,
+            chunks: &chunks,
+            segmentation_engine: &semantic.engine,
+            annotation_engine: &annotated.engine,
+            caption_adapter: &captions.adapter,
+            warnings: &warnings,
+            degraded_stages: &degraded_stages,
+        },
+    );
 
+    let index = OutputIndex {
+        video_id: ctx.video_id.clone(),
+        total_chunks: chunks.len(),
+        total_duration_sec: media.duration_sec,
+        chunks_file: format!("{}.chunks.jsonl", ctx.video_id),
+        markdown_file: markdown_file_name(&ctx.video_id),
+        report_file: Some(REPORT_FILE.to_string()),
+        viewer_file: Some(VIEWER_FILE.to_string()),
+    };
+    let index_file = format!("{}.index.json", ctx.video_id);
+    let outputs = [
+        index.chunks_file.as_str(),
+        &index.markdown_file,
+        REPORT_FILE,
+        VIEWER_FILE,
+        &index_file,
+    ];
+    publish(&ctx.out_dir, &outputs, |dir| {
+        write_chunks_jsonl(&chunks, &dir.join(&index.chunks_file))?;
+        write_markdown(&chunks, &ctx.video_id, &dir.join(&index.markdown_file))?;
+        std::fs::write(dir.join(REPORT_FILE), report)?;
+        write_viewer(
+            &ViewerData::new(&ctx.video_id, media.duration_sec, &source_path, chunks),
+            dir,
+        )?;
+        write_index(&index, &dir.join(&index_file))
+    })?;
+    // Only now does nothing refer to the images of earlier runs any more.
+    if let Err(err) = prune_generations(&ctx.out_dir, &ctx.video_id, &frame_stage.frames) {
+        eprintln!("warning: could not delete the images of earlier runs: {err}");
+    }
     Ok(())
 }
 
-async fn run_stage<T, F>(
-    ctx: &JobContext,
-    stage_name: &'static str,
-    input_hash: &str,
-    f: F,
-) -> Result<T, VidxError>
-where
-    T: Serialize,
-    F: std::future::Future<Output = Result<(PathBuf, T), VidxError>>,
-{
-    {
-        let mut manifest = ctx.manifest.lock().await;
-        manifest.mark_running(stage_name, input_hash);
-        manifest
-            .save(&ctx.out_dir.join("manifest.json"))
-            .map_err(stage_error_to_vidx)?;
+/// Write `files` with `write` into a staging directory, then move them to `out_dir`.
+///
+/// Running out of disk space or being interrupted while writing leaves the previous results
+/// as they were, and no file is ever seen half written.
+fn publish(
+    out_dir: &Path,
+    files: &[&str],
+    write: impl FnOnce(&Path) -> Result<(), VidxError>,
+) -> Result<(), VidxError> {
+    let staging = tempfile::Builder::new()
+        .prefix(".publish-")
+        .tempdir_in(out_dir)?;
+    write(staging.path())?;
+    // Catch collisions before replacing even the first file. Each rename stays on
+    // one filesystem, with the index last so it never names an unfinished file.
+    for file in files {
+        let target = out_dir.join(file);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(VidxError::Config(format!(
+                    "not a regular output file: {}",
+                    target.display()
+                )));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
     }
+    for file in files {
+        std::fs::rename(staging.path().join(file), out_dir.join(file))?;
+    }
+    Ok(())
+}
 
-    match f.await {
-        Ok((path, value)) => {
-            write_json_pretty(&path, &value)?;
-            let mut manifest = ctx.manifest.lock().await;
-            manifest.mark_done(stage_name, &path.to_string_lossy());
-            manifest
-                .save(&ctx.out_dir.join("manifest.json"))
-                .map_err(stage_error_to_vidx)?;
-            eprintln!("✓ {}", stage_name);
-            Ok(value)
+/// Result of a stage that only suggests chunk boundaries: the video can be processed without
+/// it, but the failure is reported and retried.
+fn boundary_signal<T>(
+    detected: Result<Vec<T>, VidxError>,
+    warnings: &mut Vec<String>,
+) -> Result<StageOutput<Vec<T>>, VidxError> {
+    match detected {
+        Ok(value) => Ok(StageOutput::done(value)),
+        Err(VidxError::Media(problem)) => {
+            eprintln!("warning: {problem}; continuing without it");
+            warnings.push(problem);
+            Ok(StageOutput {
+                value: Vec::new(),
+                degraded: true,
+            })
         }
-        Err(err) => {
-            let mut manifest = ctx.manifest.lock().await;
-            manifest.mark_failed(stage_name);
-            manifest
-                .save(&ctx.out_dir.join("manifest.json"))
-                .map_err(stage_error_to_vidx)?;
-            eprintln!("✗ {} - {}", stage_name, err);
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
-async fn transcribe_or_empty(
+/// Transcribe and label speakers. Both models are gone when this returns.
+async fn transcribe(
     ctx: &JobContext,
     audio_path: &Path,
     has_audio: bool,
-) -> TranscriptTimeline {
-    if !has_audio || !audio_path.exists() {
-        return TranscriptTimeline { segments: vec![] };
-    }
-
-    let adapter = WhisperCppAdapter::new(
-        &ctx.config.asr.whisper_cpp.binary_path,
-        &ctx.config.asr.whisper_cpp.model_path,
-        ctx.config.asr.whisper_cpp.threads,
-        &ctx.config.asr.language,
-    );
-
-    match adapter.transcribe(audio_path).await {
-        Ok(timeline) => timeline,
-        Err(err) => {
-            eprintln!("! ASR fallback to empty transcript: {}", err);
-            TranscriptTimeline { segments: vec![] }
-        }
-    }
-}
-
-fn select_frame_timestamps(
-    duration_sec: f64,
-    scenes: &[SceneChange],
-    periodic_interval_sec: f64,
-    max_frames: usize,
-) -> Vec<f64> {
-    if duration_sec <= 0.0 || max_frames == 0 {
-        return Vec::new();
-    }
-
-    let safe_end = if duration_sec > 0.5 {
-        duration_sec - 0.5
-    } else {
-        duration_sec
-    };
-    let mut stamps = vec![0.0, (duration_sec / 2.0).min(safe_end)];
-
-    if periodic_interval_sec > 0.0 {
-        let mut t = periodic_interval_sec;
-        while t < safe_end {
-            stamps.push(t);
-            t += periodic_interval_sec;
-        }
-    }
-
-    for scene in scenes {
-        if scene.at_sec > 0.0 && scene.at_sec < safe_end {
-            stamps.push(scene.at_sec);
-        }
-    }
-
-    for stamp in &mut stamps {
-        *stamp = stamp.clamp(0.0, safe_end);
-    }
-
-    stamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    stamps.dedup_by(|a, b| (*a - *b).abs() < 0.25);
-
-    if stamps.len() > max_frames {
-        let last = stamps.len() - 1;
-        let mut reduced = Vec::with_capacity(max_frames);
-        for idx in 0..max_frames {
-            let pos = idx as f64 * last as f64 / (max_frames.saturating_sub(1).max(1)) as f64;
-            reduced.push(stamps[pos.round() as usize]);
-        }
-        reduced.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        reduced.dedup_by(|a, b| (*a - *b).abs() < 0.25);
-        return reduced;
-    }
-
-    stamps
-}
-
-fn nearest_frame_kind(at_sec: f64, scenes: &[SceneChange]) -> FrameKind {
-    if scenes
-        .iter()
-        .any(|scene| (scene.at_sec - at_sec).abs() < 0.25)
-    {
-        FrameKind::SceneChange
-    } else {
-        FrameKind::Periodic
-    }
-}
-
-fn heuristic_semantic_chunks(
-    start_sec: f64,
-    end_sec: f64,
-    transcript: &TranscriptTimeline,
-    target_min_sec: f64,
-    target_max_sec: f64,
-) -> Vec<SemanticChunk> {
-    let duration = (end_sec - start_sec).max(0.0);
-    if duration <= 0.0 {
-        return Vec::new();
-    }
-
-    let target = ((target_min_sec + target_max_sec) / 2.0).max(1.0);
-    let count = (duration / target).ceil().max(1.0) as usize;
-    let width = duration / count as f64;
-
-    (0..count)
-        .map(|idx| {
-            let chunk_start = start_sec + width * idx as f64;
-            let chunk_end = if idx + 1 == count {
-                end_sec
-            } else {
-                start_sec + width * (idx + 1) as f64
-            };
-
-            SemanticChunk {
-                start_sec: chunk_start,
-                end_sec: chunk_end,
-                transcript_text: transcript_text_for_range(transcript, chunk_start, chunk_end),
-                rationale: if transcript.segments.is_empty() {
-                    "time-based split without transcript".to_string()
-                } else {
-                    "time-based split within coarse segment".to_string()
-                },
-            }
-        })
-        .collect()
-}
-
-fn transcript_text_for_range(
-    transcript: &TranscriptTimeline,
-    start_sec: f64,
-    end_sec: f64,
-) -> String {
-    transcript
-        .segments
-        .iter()
-        .filter(|segment| segment.end_sec > start_sec && segment.start_sec < end_sec)
-        .map(|segment| segment.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn fallback_annotate(chunk: &NormalizedChunk) -> AnnotatedChunk {
-    let transcript = chunk.transcript_text.trim();
-    let title = if transcript.is_empty() {
-        format!(
-            "Segment {} ({})",
-            chunk.chunk_id,
-            format_time_range(chunk.start_sec, chunk.end_sec)
-        )
-    } else {
-        let mut words = transcript
-            .split_whitespace()
-            .take(8)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if words.len() > 60 {
-            words.truncate(60);
-        }
-        words
-    };
-
-    let summary = if transcript.is_empty() {
-        "No transcript available. Chunk generated from timing and visual boundaries.".to_string()
-    } else {
-        summarize_text(transcript, 180)
-    };
-
-    let keywords = extract_keywords(transcript, &title);
-
-    AnnotatedChunk {
-        chunk_id: chunk.chunk_id.clone(),
-        parent_segment_id: chunk.parent_segment_id.clone(),
-        start_sec: chunk.start_sec,
-        end_sec: chunk.end_sec,
-        transcript_text: chunk.transcript_text.clone(),
-        title,
-        summary,
-        keywords,
-    }
-}
-
-fn summarize_text(text: &str, limit: usize) -> String {
-    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let char_count = compact.chars().count();
-    if char_count <= limit {
-        compact
-    } else {
-        let prefix = compact
-            .chars()
-            .take(limit.saturating_sub(3))
-            .collect::<String>();
-        format!("{prefix}...")
-    }
-}
-
-fn extract_keywords(transcript: &str, title: &str) -> Vec<String> {
-    let mut keywords = title
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .chain(transcript.split(|c: char| !c.is_alphanumeric() && c != '_'))
-        .filter_map(|word| {
-            let normalized = word.trim().to_lowercase();
-            if normalized.len() >= 4 {
-                Some(normalized)
-            } else {
-                None
-            }
-        })
-        .filter(|word| {
-            !matches!(
-                word.as_str(),
-                "this" | "that" | "with" | "from" | "chunk" | "segment"
-            )
-        })
-        .collect::<Vec<_>>();
-
-    keywords.sort();
-    keywords.dedup();
-    keywords.truncate(8);
-
-    if keywords.is_empty() {
-        vec!["video".to_string()]
-    } else {
-        keywords
-    }
-}
-
-fn build_chunks(
-    ctx: &JobContext,
-    source_path: &str,
-    source_hash: &str,
-    annotated: &[AnnotatedChunk],
-    frame_artifacts: &[FrameArtifact],
-    has_audio: bool,
-) -> Vec<Chunk> {
-    annotated
-        .iter()
-        .map(|chunk| {
-            let image_refs = frame_artifacts
-                .iter()
-                .filter(|frame| frame.at_sec >= chunk.start_sec && frame.at_sec <= chunk.end_sec)
-                .map(|frame| ImageRef {
-                    path: frame.path.clone(),
-                    at_sec: frame.at_sec,
-                    kind: frame.kind.clone(),
-                    analyzed: frame.analyzed,
-                })
-                .collect::<Vec<_>>();
-
-            let (ocr_text, visual_caption) =
-                collect_chunk_visual_data(chunk.start_sec, chunk.end_sec, frame_artifacts);
-            let has_ocr = ocr_text.is_some();
-            let has_visual = !image_refs.is_empty();
-            let embedding_text = build_embedding_text(
-                &chunk.title,
-                &chunk.summary,
-                &chunk.transcript_text,
-                ocr_text.as_deref(),
-                visual_caption.as_deref(),
-            );
-
-            Chunk {
-                schema_version: "1.0".to_string(),
-                video_id: ctx.video_id.clone(),
-                source_type: "local_mp4".to_string(),
-                source_path: source_path.to_string(),
-                source_hash: source_hash.to_string(),
-                chunk_id: chunk.chunk_id.clone(),
-                parent_segment_id: chunk.parent_segment_id.clone(),
-                start_sec: chunk.start_sec,
-                end_sec: chunk.end_sec,
-                start_tc: format_timecode(chunk.start_sec),
-                end_tc: format_timecode(chunk.end_sec),
-                duration_sec: (chunk.end_sec - chunk.start_sec).max(0.0),
-                content_type: ContentType::ScreenRecording,
-                speaker_info: vec![],
-                title: chunk.title.clone(),
-                summary: chunk.summary.clone(),
-                transcript: chunk.transcript_text.clone(),
-                ocr_text,
-                visual_caption,
-                keywords: chunk.keywords.clone(),
-                embedding_text,
-                image_refs,
-                source_jump_ref: SourceJumpRef {
-                    ref_type: "local".to_string(),
-                    start_sec: chunk.start_sec,
-                },
-                modality_flags: ModalityFlags {
-                    has_speech: has_audio && !chunk.transcript_text.trim().is_empty(),
-                    has_ocr,
-                    has_visual,
-                },
-                processing_meta: ProcessingMeta {
-                    segmentation_rationale: Some(
-                        "coarse+time-based semantic segmentation".to_string(),
-                    ),
-                    asr_adapter: ctx.config.asr.adapter.clone(),
-                    vlm_adapter: ctx.config.vision.caption.adapter.clone(),
-                    generated_at: Utc::now(),
-                },
-            }
-        })
-        .collect()
-}
-
-fn build_embedding_text(
-    title: &str,
-    summary: &str,
-    transcript: &str,
-    ocr_text: Option<&str>,
-    visual_caption: Option<&str>,
-) -> String {
-    [
-        Some(title.trim()),
-        Some(summary.trim()),
-        Some(transcript.trim()),
-        ocr_text.map(str::trim),
-        visual_caption.map(str::trim),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n\n")
-}
-
-fn collect_chunk_visual_data(
-    start_sec: f64,
-    end_sec: f64,
-    frame_artifacts: &[FrameArtifact],
-) -> (Option<String>, Option<String>) {
-    let mut ocr_parts = Vec::new();
-    let mut caption_parts = Vec::new();
-    let mut seen_ocr = HashSet::new();
-    let mut seen_caption = HashSet::new();
-
-    for frame in frame_artifacts
-        .iter()
-        .filter(|frame| frame.at_sec >= start_sec && frame.at_sec <= end_sec)
-    {
-        if let Some(text) = frame.ocr_text.as_deref() {
-            let normalized = text.trim();
-            if !normalized.is_empty() && seen_ocr.insert(normalized.to_string()) {
-                ocr_parts.push(normalized.to_string());
-            }
-        }
-
-        if let Some(text) = frame.visual_caption.as_deref() {
-            let normalized = text.trim();
-            if !normalized.is_empty() && seen_caption.insert(normalized.to_string()) {
-                caption_parts.push(normalized.to_string());
-            }
-        }
-    }
-
-    let ocr_text = (!ocr_parts.is_empty()).then(|| ocr_parts.join("\n"));
-    let visual_caption = (!caption_parts.is_empty()).then(|| caption_parts.join(" "));
-    (ocr_text, visual_caption)
-}
-
-fn dedupe_frame_candidates(
-    candidates: Vec<FrameCandidate>,
-    distance_threshold: usize,
-) -> Vec<FrameArtifact> {
-    let mut selected_hashes = Vec::new();
-    let mut selected = Vec::new();
-
-    for candidate in candidates {
-        let is_duplicate = candidate.dhash.is_some_and(|hash| {
-            selected_hashes
-                .iter()
-                .any(|seen| hamming_distance(hash, *seen) <= distance_threshold)
-        });
-
-        if is_duplicate {
-            continue;
-        }
-
-        if let Some(hash) = candidate.dhash {
-            selected_hashes.push(hash);
-        }
-
-        selected.push(FrameArtifact {
-            path: candidate.path,
-            at_sec: candidate.at_sec,
-            kind: candidate.kind,
-            analyzed: true,
-            ocr_text: None,
-            visual_caption: None,
-        });
-    }
-
-    selected
-}
-
-async fn enrich_frame_artifacts(
-    ctx: &JobContext,
-    mut frames: Vec<FrameArtifact>,
-    chunks: &[NormalizedChunk],
-) -> Vec<FrameArtifact> {
-    if frames.is_empty() {
-        return frames;
-    }
-
-    let ocr_adapter = TesseractAdapter::new(ocr_binary_path(ctx));
-    let ocr_languages = ctx
-        .config
-        .vision
-        .ocr
-        .languages
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-
-    for frame in &mut frames {
-        frame.ocr_text = ocr_adapter
-            .extract_text(Path::new(&frame.path), &ocr_languages)
-            .await
-            .ok()
-            .and_then(|text| {
-                let trimmed = text.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            });
-    }
-
-    if let Some(vlm_adapter) = claude_vlm_from_env(ctx) {
-        let selected =
-            select_caption_frame_indices(&frames, chunks, ctx.config.vision.caption.max_per_chunk);
-        for index in selected {
-            if let Some(frame) = frames.get_mut(index) {
-                frame.visual_caption = vlm_adapter
-                    .caption(Path::new(&frame.path))
-                    .await
-                    .ok()
-                    .and_then(|text| {
-                        let trimmed = text.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    });
-            }
-        }
-    }
-
-    frames
-}
-
-fn ocr_binary_path(ctx: &JobContext) -> &str {
-    &ctx.config.vision.ocr.adapter
-}
-
-fn select_caption_frame_indices(
-    frames: &[FrameArtifact],
-    chunks: &[NormalizedChunk],
-    max_per_chunk: usize,
-) -> Vec<usize> {
-    if max_per_chunk == 0 {
-        return Vec::new();
-    }
-
-    let mut selected = Vec::new();
-
-    for chunk in chunks {
-        let mut indices = frames
-            .iter()
-            .enumerate()
-            .filter(|(_, frame)| frame.at_sec >= chunk.start_sec && frame.at_sec <= chunk.end_sec)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-
-        indices.sort_by(|left, right| {
-            let left_frame = &frames[*left];
-            let right_frame = &frames[*right];
-            match (
-                left_frame.kind == FrameKind::SceneChange,
-                right_frame.kind == FrameKind::SceneChange,
-            ) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                _ => left_frame
-                    .at_sec
-                    .partial_cmp(&right_frame.at_sec)
-                    .unwrap_or(Ordering::Equal),
-            }
-        });
-
-        selected.extend(indices.into_iter().take(max_per_chunk));
-    }
-
-    selected.sort_unstable();
-    selected.dedup();
-    selected
-}
-
-fn anthropic_client_from_env(ctx: &JobContext) -> Option<AnthropicClient> {
-    std::env::var("ANTHROPIC_API_KEY").ok().and_then(|api_key| {
-        let trimmed = api_key.trim();
-        (!trimmed.is_empty()).then(|| {
-            AnthropicClient::new(
-                trimmed,
-                &ctx.config.llm.model,
-                ctx.config.llm.max_concurrency,
-            )
-        })
-    })
-}
-
-fn claude_vlm_from_env(ctx: &JobContext) -> Option<ClaudeVlmAdapter> {
-    std::env::var("ANTHROPIC_API_KEY").ok().and_then(|api_key| {
-        let trimmed = api_key.trim();
-        (!trimmed.is_empty())
-            .then(|| ClaudeVlmAdapter::new(trimmed, &ctx.config.vision.caption.model))
-    })
-}
-
-fn format_time_range(start_sec: f64, end_sec: f64) -> String {
-    format!(
-        "{}-{}",
-        format_timecode(start_sec),
-        format_timecode(end_sec)
+) -> Result<TranscriptStageArtifact, VidxError> {
+    // Part of the key, so that adding or editing a subtitle file takes effect.
+    let sidecar = load_sidecar_transcript(&ctx.source_path)
+        .ok()
+        .flatten()
+        .map(|sidecar| sidecar.timeline);
+    let run = run_stage(
+        ctx,
+        ASR,
+        (&ctx.config.asr, has_audio, sidecar),
+        |_| true,
+        async {
+            let artifact = resolve_transcript_stage(ctx, audio_path, has_audio).await;
+            let artifact = storable(ctx, label_speakers(ctx, audio_path, artifact).await);
+            Ok(StageOutput {
+                degraded: asr_should_be_retried(&artifact),
+                value: artifact,
+            })
+        },
     )
-}
-
-fn format_timecode(seconds: f64) -> String {
-    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
-    let hours = total_ms / 3_600_000;
-    let minutes = (total_ms % 3_600_000) / 60_000;
-    let secs = (total_ms % 60_000) / 1000;
-    let millis = total_ms % 1000;
-
-    format!("{hours:02}:{minutes:02}:{secs:02}.{millis:03}")
-}
-
-fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<(), VidxError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    .await?;
+    let mut artifact = run.value;
+    if may_update(ctx, ASR) {
+        // Retry labelling alone; transcribing again would cost far more.
+        if run.cached && artifact.diarization == DiarizationStatus::Failed {
+            artifact = storable(ctx, label_speakers(ctx, audio_path, artifact).await);
+            rewrite_artifact(ctx, ASR, &artifact).await?;
+        }
+        let degraded = artifact.degraded || artifact.diarization == DiarizationStatus::Failed;
+        mark_degraded(ctx, ASR, degraded).await?;
     }
-    let json = serde_json::to_string_pretty(value)?;
-    std::fs::write(path, json)?;
-    Ok(())
+    Ok(artifact)
 }
 
-fn write_chunks_jsonl(chunks: &[Chunk], path: &Path) -> Result<(), VidxError> {
-    use std::io::Write;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file = std::fs::File::create(path)?;
-    let mut writer = std::io::BufWriter::new(file);
-    for chunk in chunks {
-        serde_json::to_writer(&mut writer, chunk)?;
-        writer.write_all(b"\n")?;
-    }
-    writer.flush()?;
-    Ok(())
+/// `--from` promises that earlier stages stay as they are.
+fn may_update(ctx: &JobContext, index: usize) -> bool {
+    ctx.from_stage.is_none_or(|from| index >= from)
 }
 
-fn stage_error_to_vidx(err: crate::stage::StageError) -> VidxError {
-    VidxError::Config(err.to_string())
+fn clip_segments(segments: Vec<CoarseSegment>, range: ProcessingRange) -> Vec<CoarseSegment> {
+    segments
+        .into_iter()
+        .map(|segment| CoarseSegment {
+            start_sec: segment.start_sec.max(range.start_sec),
+            end_sec: segment.end_sec.min(range.end_sec),
+            ..segment
+        })
+        .filter(|segment| segment.end_sec > segment.start_sec)
+        .enumerate()
+        .map(|(index, segment)| CoarseSegment { index, ..segment })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Manifest;
-    use vidx_core::Config;
-    use vidx_core::TranscriptSegment;
+    use crate::testing::{job_context, offline_config};
+    use std::process::Command;
+    use vidx_core::{Chunk, FrameDetail, TimeRange};
+    use vidx_output::read_chunks_jsonl;
 
-    #[test]
-    fn test_select_frame_timestamps_bounds() {
-        let scenes = vec![
-            SceneChange {
-                at_sec: 10.0,
-                score: 0.0,
-            },
-            SceneChange {
-                at_sec: 50.0,
-                score: 0.0,
-            },
-        ];
-        let stamps = select_frame_timestamps(60.0, &scenes, 20.0, 5);
-        assert!(!stamps.is_empty());
-        assert!(stamps.iter().all(|sec| *sec >= 0.0 && *sec <= 60.0));
-        assert!(stamps.len() <= 5);
-    }
-
-    #[test]
-    fn test_heuristic_semantic_chunks_cover_interval() {
-        let timeline = TranscriptTimeline {
-            segments: vec![TranscriptSegment {
-                start_sec: 0.0,
-                end_sec: 180.0,
-                text: "text".to_string(),
-                speaker: None,
-                confidence: None,
-            }],
-        };
-        let chunks = heuristic_semantic_chunks(0.0, 180.0, &timeline, 30.0, 90.0);
-        assert!(!chunks.is_empty());
-        assert_eq!(chunks.first().unwrap().start_sec, 0.0);
-        assert_eq!(chunks.last().unwrap().end_sec, 180.0);
-    }
-
-    #[test]
-    fn test_build_embedding_text_skips_empty_parts() {
-        let text = build_embedding_text("title", "", "body", None, None);
-        assert_eq!(text, "title\n\nbody");
-    }
-
-    #[test]
-    fn test_heuristic_semantic_chunks_split_transcript_by_timeline() {
-        let timeline = TranscriptTimeline {
-            segments: vec![
-                TranscriptSegment {
-                    start_sec: 0.0,
-                    end_sec: 10.0,
-                    text: "intro".to_string(),
-                    speaker: None,
-                    confidence: None,
-                },
-                TranscriptSegment {
-                    start_sec: 10.0,
-                    end_sec: 20.0,
-                    text: "details".to_string(),
-                    speaker: None,
-                    confidence: None,
-                },
-            ],
-        };
-
-        let chunks = heuristic_semantic_chunks(0.0, 20.0, &timeline, 10.0, 10.0);
-
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].transcript_text, "intro");
-        assert_eq!(chunks[1].transcript_text, "details");
-    }
-
-    #[test]
-    fn test_build_chunks_includes_visual_analysis() {
-        let config = Config::default();
-        let manifest = Manifest::new("test_video", "/tmp/test.mp4", "sha256:src", "sha256:cfg");
-        let ctx = JobContext {
-            video_id: "test_video".to_string(),
-            source_path: PathBuf::from("/tmp/test.mp4"),
-            out_dir: PathBuf::from("/tmp/out"),
-            config,
-            manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
-        };
-        let annotated = vec![AnnotatedChunk {
-            chunk_id: "test_video_chunk_0000".to_string(),
-            parent_segment_id: String::new(),
-            start_sec: 0.0,
-            end_sec: 30.0,
-            transcript_text: "transcript".to_string(),
-            title: "title".to_string(),
-            summary: "summary".to_string(),
-            keywords: vec!["keyword".to_string()],
-        }];
-        let frames = vec![
-            FrameArtifact {
-                path: "frame0.jpg".to_string(),
-                at_sec: 5.0,
-                kind: FrameKind::SceneChange,
-                analyzed: true,
-                ocr_text: Some("Save Project".to_string()),
-                visual_caption: Some("Settings dialog".to_string()),
-            },
-            FrameArtifact {
-                path: "frame1.jpg".to_string(),
-                at_sec: 12.0,
-                kind: FrameKind::Periodic,
-                analyzed: false,
-                ocr_text: None,
-                visual_caption: None,
-            },
-        ];
-
-        let chunks = build_chunks(
-            &ctx,
-            "/tmp/test.mp4",
-            "sha256:src",
-            &annotated,
-            &frames,
-            true,
+    /// 24 s of three differently coloured 8 s screens with sound, and matching subtitles.
+    fn synthetic_video(dir: &Path) -> Option<std::path::PathBuf> {
+        let video = dir.join("clip.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=10:d=8"])
+            .args(["-f", "lavfi", "-i", "color=c=white:s=320x240:r=10:d=8"])
+            .args(["-f", "lavfi", "-i", "smptebars=s=320x240:r=10:d=8"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=24"])
+            .args(["-filter_complex", "[0][1][2]concat=n=3:v=1[v]"])
+            .args(["-map", "[v]", "-map", "3:a", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if matches!(&status, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        assert!(
+            status.unwrap().success(),
+            "ffmpeg failed to encode the test video"
         );
+        std::fs::write(
+            dir.join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:05,000\nまず、この画面を見てください。\n\n\
+             2\n00:00:07,000 --> 00:00:10,000\nここで保存ボタンをクリックします。\n\n\
+             3\n00:00:17,000 --> 00:00:23,900\nFinally, the result appears here.\n",
+        )
+        .unwrap();
+        Some(video)
+    }
 
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].ocr_text.as_deref(), Some("Save Project"));
-        assert_eq!(chunks[0].visual_caption.as_deref(), Some("Settings dialog"));
-        assert!(chunks[0].modality_flags.has_ocr);
-        assert!(chunks[0].image_refs[0].analyzed);
-        assert!(chunks[0].embedding_text.contains("Save Project"));
-        assert!(chunks[0].embedding_text.contains("Settings dialog"));
+    fn context(dir: &Path, video: std::path::PathBuf) -> JobContext {
+        job_context(video, dir.join("out"), offline_config())
+    }
+
+    fn chunks(ctx: &JobContext) -> Vec<Chunk> {
+        read_chunks_jsonl(&ctx.out_dir.join("test_video.chunks.jsonl")).unwrap()
+    }
+
+    fn modified(ctx: &JobContext, name: &str) -> std::time::SystemTime {
+        std::fs::metadata(ctx.out_dir.join(name))
+            .unwrap()
+            .modified()
+            .unwrap()
     }
 
     #[test]
-    fn test_ocr_binary_path_uses_configured_adapter() {
-        let mut config = Config::default();
-        config.vision.ocr.adapter = "custom-tesseract".to_string();
-        let manifest = Manifest::new("test_video", "/tmp/test.mp4", "sha256:src", "sha256:cfg");
-        let ctx = JobContext {
-            video_id: "test_video".to_string(),
-            source_path: PathBuf::from("/tmp/test.mp4"),
-            out_dir: PathBuf::from("/tmp/out"),
-            config,
-            manifest: std::sync::Arc::new(tokio::sync::Mutex::new(manifest)),
+    fn test_clip_segments_drops_outside_and_renumbers() {
+        let segment = |index: usize, start_sec: f64, end_sec: f64| CoarseSegment {
+            index,
+            start_sec,
+            end_sec,
+            transcript_text: String::new(),
         };
+        let clipped = clip_segments(
+            vec![segment(0, 0.0, 10.0), segment(1, 10.0, 20.0)],
+            ProcessingRange {
+                start_sec: 12.0,
+                end_sec: 18.0,
+            },
+        );
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(
+            (clipped[0].index, clipped[0].start_sec, clipped[0].end_sec),
+            (0, 12.0, 18.0)
+        );
+    }
 
-        assert_eq!(ocr_binary_path(&ctx), "custom-tesseract");
+    #[tokio::test]
+    async fn test_run_pipeline_grounds_speech_and_writes_all_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        for name in [
+            "test_video.md",
+            "report.md",
+            "viewer.html",
+            "test_video.index.json",
+        ] {
+            assert!(ctx.out_dir.join(name).is_file(), "{name}");
+        }
+        let chunks = chunks(&ctx);
+        let duration = chunks.last().unwrap().end_sec;
+        assert!(duration <= 24.2);
+        assert!(chunks.iter().all(|chunk| chunk.modality_flags.has_visual));
+        for image in chunks.iter().flat_map(|chunk| &chunk.image_refs) {
+            assert!(ctx.out_dir.join(&image.path).is_file(), "{}", image.path);
+        }
+
+        let steps = chunks
+            .iter()
+            .flat_map(|chunk| &chunk.grounded_steps)
+            .collect::<Vec<_>>();
+        assert_eq!(steps.len(), 3);
+        // The click is announced at 7 s; the screen it leads to appears at 8 s.
+        let click = steps
+            .iter()
+            .find(|step| step.transcript.contains("クリック"))
+            .unwrap();
+        assert!(click.frame_at_sec.unwrap() >= 8.0, "{click:?}");
+        assert!(!click.deictic_cues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_pipeline_second_run_hits_cache_and_settings_invalidate_selectively() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let frames_before = modified(&ctx, "stage5_frames.json");
+        let semantic_before = modified(&ctx, "stage7_semantic.json");
+        let first = chunks(&ctx);
+
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert_eq!(modified(&ctx, "stage5_frames.json"), frames_before);
+        assert_eq!(modified(&ctx, "stage7_semantic.json"), semantic_before);
+        assert_eq!(chunks(&ctx)[0].transcript, first[0].transcript);
+
+        ctx.config.segment.semantic.target_max_sec += 1.0;
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert_eq!(modified(&ctx, "stage5_frames.json"), frames_before);
+        assert_ne!(modified(&ctx, "stage7_semantic.json"), semantic_before);
+
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:05,000\nedited subtitle\n",
+        )
+        .unwrap();
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(chunks(&ctx)[0].transcript.contains("edited subtitle"));
+    }
+
+    #[tokio::test]
+    async fn test_run_pipeline_honors_to_and_from_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        ctx.to_stage = Some(SCENE);
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(ctx.out_dir.join("stage4_scene.json").is_file());
+        assert!(!ctx.out_dir.join("stage5_frames.json").exists());
+        assert!(!ctx.out_dir.join("report.md").exists());
+
+        ctx.to_stage = None;
+        ctx.from_stage = Some(SEMANTIC);
+        let error = run_pipeline(ctx.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("--from needs a finished"));
+
+        let scene_before = modified(&ctx, "stage4_scene.json");
+        ctx.from_stage = Some(FRAMES);
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert_eq!(modified(&ctx, "stage4_scene.json"), scene_before);
+        assert!(!chunks(&ctx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_pipeline_focus_range_and_details_stay_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        for detail in [
+            FrameDetail::Transcript,
+            FrameDetail::Efficient,
+            FrameDetail::Complete,
+        ] {
+            let mut ctx = context(dir.path(), video.clone());
+            ctx.config.frames.detail = detail;
+            ctx.time_range = Some(TimeRange {
+                start_sec: 6.0,
+                end_sec: Some(20.0),
+            });
+            ctx.cue_timestamps = vec![12.0, 23.0];
+            run_pipeline(ctx.clone()).await.unwrap();
+
+            let chunks = chunks(&ctx);
+            assert_eq!(chunks[0].start_sec, 6.0);
+            assert_eq!(chunks.last().unwrap().end_sec, 20.0);
+            let images = chunks
+                .iter()
+                .flat_map(|chunk| &chunk.image_refs)
+                .collect::<Vec<_>>();
+            assert!(images.iter().any(|image| image.at_sec == 12.0));
+            assert!(
+                images
+                    .iter()
+                    .all(|image| (6.0..=20.0).contains(&image.at_sec))
+            );
+            for step in chunks.iter().flat_map(|chunk| &chunk.grounded_steps) {
+                assert!(step.start_sec >= 6.0 && step.end_sec <= 20.0);
+                assert!(step.start_sec < step.end_sec);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_frame_rerun_never_mixes_old_results_with_new_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let caption_before = modified(&ctx, "stage10_caption.json");
+
+        // Same frames at the same times, so only the image contents change.
+        ctx.config.vision.max_width = 160;
+        ctx.from_stage = Some(FRAMES);
+        ctx.to_stage = Some(FRAMES);
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        ctx.to_stage = None;
+        ctx.from_stage = Some(GROUND);
+        let error = run_pipeline(ctx.clone()).await.unwrap_err().to_string();
+        assert!(error.contains("made from older results"), "{error}");
+        assert_eq!(modified(&ctx, "stage10_caption.json"), caption_before);
+
+        ctx.from_stage = None;
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert_ne!(modified(&ctx, "stage10_caption.json"), caption_before);
+    }
+
+    /// Paths of all images that the viewer and the chunks refer to.
+    fn published_images(ctx: &JobContext) -> Vec<std::path::PathBuf> {
+        let viewer = std::fs::read_to_string(ctx.out_dir.join("viewer.html")).unwrap();
+        let chunks = chunks(ctx);
+        let images = chunks
+            .iter()
+            .flat_map(|chunk| &chunk.image_refs)
+            .inspect(|image| assert!(viewer.contains(&image.path), "{}", image.path))
+            .map(|image| ctx.out_dir.join(&image.path))
+            .collect::<Vec<_>>();
+        assert!(!images.is_empty());
+        images
+    }
+
+    #[tokio::test]
+    async fn test_partial_frame_rerun_keeps_published_images_until_outputs_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let old = published_images(&ctx)
+            .into_iter()
+            .map(|path| (std::fs::read(&path).unwrap(), path))
+            .collect::<Vec<_>>();
+        let generations = || {
+            std::fs::read_dir(ctx.out_dir.join("images/test_video"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(generations(), 1);
+
+        let mut partial = ctx.clone();
+        partial.config.vision.max_width = 160;
+        partial.from_stage = Some(FRAMES);
+        partial.to_stage = Some(FRAMES);
+        run_pipeline(partial).await.unwrap();
+        assert_eq!(generations(), 2);
+        for (content, path) in &old {
+            assert_eq!(&std::fs::read(path).unwrap(), content);
+        }
+
+        ctx.config.vision.max_width = 160;
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(old.iter().all(|(_, path)| !path.exists()));
+        assert!(published_images(&ctx).iter().all(|path| path.is_file()));
+        let count = std::fs::read_dir(ctx.out_dir.join("images/test_video"))
+            .unwrap()
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    /// Tesseract that fails on the first image it is given, and works once `fixed` exists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_partial_ocr_failure_is_degraded_in_manifest_and_report_and_retried_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let tesseract = dir.path().join("tesseract");
+        std::fs::write(
+            &tesseract,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in --version) exit 0 ;; --list-langs) echo eng; exit 0 ;; esac\n\
+                 cd '{}'\n\
+                 if [ ! -e fixed ] && [ ! -e failed ]; then\n\
+                 touch failed; echo \"bad image in $PWD/out/images\" >&2; exit 1; fi\n\
+                 echo Settings\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tesseract, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = context(dir.path(), video);
+        ctx.config.vision.ocr_adapter = vidx_core::OcrAdapterKind::Tesseract;
+        ctx.config.vision.tesseract_path = tesseract.to_string_lossy().to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        assert!(ctx.manifest.lock().await.stages["stage5_frames"].degraded);
+        let read = |name: &str| std::fs::read_to_string(ctx.out_dir.join(name)).unwrap();
+        let report = read("report.md");
+        assert!(
+            report.contains("- Degraded stages: stage5_frames"),
+            "{report}"
+        );
+        assert!(report.contains("tesseract failed for 1 of"), "{report}");
+        let artifact = read("stage5_frames.json");
+        assert!(artifact.contains("\"failed_images\": 1"), "{artifact}");
+        assert!(artifact.contains("bad image in ./images"), "{artifact}");
+        assert!(!artifact.contains(&*ctx.out_dir.to_string_lossy()));
+
+        let image = published_images(&ctx).remove(0);
+        let extracted = std::fs::metadata(&image).unwrap().modified().unwrap();
+        std::fs::write(dir.path().join("fixed"), "").unwrap();
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(!ctx.manifest.lock().await.stages["stage5_frames"].degraded);
+        assert!(read("report.md").contains("- Processing path: primary"));
+        assert!(read("stage5_frames.json").contains("\"failed_images\": 0"));
+        assert_eq!(
+            std::fs::metadata(&image).unwrap().modified().unwrap(),
+            extracted,
+            "frames are not extracted again"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_moved_output_directory_stays_cached_and_holds_no_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let out = ctx.out_dir.to_string_lossy().to_string();
+        for entry in std::fs::read_dir(&ctx.out_dir).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                assert!(!text.contains(&out), "{}", entry.path().display());
+            }
+        }
+        let audio = std::fs::read_to_string(ctx.out_dir.join("stage1_audio.json")).unwrap();
+        assert!(audio.contains("\"audio/audio.wav\""), "{audio}");
+
+        let before = modified(&ctx, "stage1_audio.json");
+        let moved = dir.path().join("moved");
+        std::fs::rename(&ctx.out_dir, &moved).unwrap();
+        ctx.out_dir = moved;
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert_eq!(modified(&ctx, "stage1_audio.json"), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_scan_is_reported_degraded_and_retried() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        // Only the settle-frame scan asks for raw video.
+        let ffmpeg = dir.path().join("ffmpeg-without-scan");
+        std::fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *rawvideo*) head -c {} /dev/zero; echo 'incomplete scan' >&2; exit 1 ;; esac\n\
+                 exec ffmpeg \"$@\"\n",
+                vidx_media::visual_scan::SCAN_WIDTH * vidx_media::visual_scan::SCAN_HEIGHT
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = context(dir.path(), video);
+        let report =
+            |ctx: &JobContext| std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+
+        let working = ctx.config.media.ffmpeg_path.clone();
+        ctx.config.media.ffmpeg_path = ffmpeg.to_string_lossy().to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(ctx.manifest.lock().await.stages["stage5_frames"].degraded);
+        let text = report(&ctx);
+        assert!(text.contains("- Processing path: degraded"), "{text}");
+        assert!(text.contains("- Degraded stages: stage5_frames"), "{text}");
+        assert!(text.contains("settle-frame scan failed"), "{text}");
+        assert!(text.contains("incomplete scan"), "{text}");
+
+        // Nothing but the cause of the failure changed, and that is not part of the key.
+        ctx.config.media.ffmpeg_path = working;
+        run_pipeline(ctx.clone()).await.unwrap();
+        assert!(!ctx.manifest.lock().await.stages["stage5_frames"].degraded);
+        let text = report(&ctx);
+        assert!(text.contains("- Processing path: primary"), "{text}");
+        assert!(text.contains("- Engine: settle_scan"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_video_named_report_keeps_its_chunk_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        ctx.video_id = "Report".to_string();
+
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(ctx.out_dir.join(name)).unwrap();
+        let index: OutputIndex = serde_json::from_str(&read("Report.index.json")).unwrap();
+        assert!(read(&index.markdown_file).starts_with("# Video Analysis: Report"));
+        assert!(read("report.md").contains("- Processing path:"));
+    }
+
+    #[test]
+    fn test_publication_preserves_unrelated_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join(".publish");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("keep"), "mine").unwrap();
+        publish(dir.path(), &["a"], |staging| {
+            std::fs::write(staging.join("a"), "new")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(other.join("keep")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn test_publication_leaves_old_outputs_if_a_later_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a");
+        std::fs::write(&first, "previous").unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let result = publish(dir.path(), &["a", "b"], |staging| {
+            std::fs::write(staging.join("a"), "new")?;
+            std::fs::write(staging.join("b"), "new")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(first).unwrap(), b"previous");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_outputs_are_replaced_as_whole_files() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let ctx = context(dir.path(), video);
+        run_pipeline(ctx.clone()).await.unwrap();
+        let names = [
+            "test_video.chunks.jsonl",
+            "test_video.md",
+            "report.md",
+            "viewer.html",
+            "test_video.index.json",
+        ];
+        let before = names.map(|name| {
+            let path = ctx.out_dir.join(name);
+            (
+                std::fs::read(&path).unwrap(),
+                std::fs::File::open(path).unwrap(),
+            )
+        });
+
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:05,000\nedited subtitle\n",
+        )
+        .unwrap();
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        // Whoever is still reading the previous files sees them unchanged and complete.
+        for (content, mut file) in before {
+            let mut now = Vec::new();
+            file.read_to_end(&mut now).unwrap();
+            assert!(now == content);
+        }
+        assert!(!std::fs::read_dir(&ctx.out_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".publish")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_detection_degrades_the_run_and_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: ffmpeg not available");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        let broken = dir.path().join("ffmpeg");
+        std::fs::write(
+            &broken,
+            "#!/bin/sh\ncase \"$*\" in *silencedetect*|*showinfo*) echo 'broken stream' >&2; exit 1 ;; esac\n\
+             exec ffmpeg \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.config.media.ffmpeg_path = broken.to_string_lossy().to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let report = || std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report().contains("- Processing path: degraded"));
+        assert!(report().contains("stage3_silence") && report().contains("stage4_scene"));
+        assert!(report().contains("broken stream"));
+
+        ctx.config.media.ffmpeg_path = "ffmpeg".to_string();
+        run_pipeline(ctx.clone()).await.unwrap();
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report.contains("- Processing path: primary"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_end_cue_reports_the_replacement_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(video) = synthetic_video(dir.path()) else {
+            eprintln!("skipped: needs ffmpeg to encode a 10 fps sample");
+            return;
+        };
+        let mut ctx = context(dir.path(), video);
+        ctx.config.frames.detail = FrameDetail::Transcript;
+        ctx.cue_timestamps = vec![23.8, 24.0];
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        let stage: FrameStageArtifact =
+            serde_json::from_slice(&std::fs::read(ctx.out_dir.join("stage5_frames.json")).unwrap())
+                .unwrap();
+        let times = stage
+            .frames
+            .iter()
+            .map(|frame| frame.at_sec)
+            .collect::<Vec<_>>();
+        assert_eq!(times, [23.8, 23.9]);
+        assert!(stage.selection.fallback);
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(report.contains("Processing path: degraded"), "{report}");
+        assert!(
+            report.contains("no frame at 24.000s, used 23.900s"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sound_that_outlasts_the_picture_does_not_stop_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("clip.mp4");
+        let encoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=10:d=4"])
+            .args(["-f", "lavfi", "-i", "sine=duration=40"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if matches!(&encoded, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("skipped: install ffmpeg to encode the test video");
+            return;
+        }
+        assert!(
+            encoded.unwrap().success(),
+            "ffmpeg failed to encode the test video"
+        );
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:01,000 --> 00:00:03,000\nOpen the menu.\n",
+        )
+        .unwrap();
+        let mut ctx = context(dir.path(), video);
+        ctx.cue_timestamps = vec![2.0, 30.0];
+
+        run_pipeline(ctx.clone()).await.unwrap();
+
+        assert!(chunks(&ctx)[0].modality_flags.has_visual);
+        let report = std::fs::read_to_string(ctx.out_dir.join("report.md")).unwrap();
+        assert!(
+            report.contains("- Cue frames: 1 pinned, 1 dropped"),
+            "{report}"
+        );
     }
 }

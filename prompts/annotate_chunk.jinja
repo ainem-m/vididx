@@ -1,8 +1,13 @@
-Analyze the following transcript segment and generate metadata for it.
+Analyze the following transcript segment of a video and generate metadata for it.
 
-Transcript ({{ duration_sec }}s, {{ duration_sec|round|int }}s):
+Transcript ({{ duration_sec|round|int }}s):
 {{ transcript_text }}
-
+{% if ocr_text %}
+Text visible on screen during this segment:
+{{ ocr_text }}
+{% endif %}{% if viewing_intent %}
+The viewer wants to know: {{ viewing_intent }}
+{% endif %}
 Generate a JSON object with the following schema:
 {
   "title": "<concise title for this segment, max 50 characters>",
@@ -11,7 +16,8 @@ Generate a JSON object with the following schema:
 }
 
 Requirements:
+- Write in the language of the transcript
 - Title should be specific and descriptive, capturing the main topic
 - Summary should concisely capture the key points and important information
-- Keywords should be the 3 most important concepts or entities mentioned
+- Keywords should be the 3-7 most important concepts, UI elements, or entities
 - Return ONLY valid JSON, no markdown or additional text

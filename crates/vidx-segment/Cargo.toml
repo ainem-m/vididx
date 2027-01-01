@@ -14,3 +14,4 @@ tera = "1"
 
 [dev-dependencies]
 tempfile = "3"
+vidx-core = { path = "../vidx-core", features = ["test-util"] }

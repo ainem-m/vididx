@@ -1,11 +1,17 @@
-Analyze the following transcript and identify semantic boundaries where the content shifts to a different topic or theme.
+Analyze the following transcript and identify semantic boundaries where the content shifts to a different topic, task step, or theme.
 
-Transcript (duration {{ duration_sec }}s):
-{{ transcript_text }}
-
+Transcript from {{ start_sec }}s to {{ end_sec }}s (each line: [start - end] speaker: text, times in seconds):
+{{ transcript }}
+{% if speaker_turns %}
+Speaker changes at (s): {{ speaker_turns }}
+{% endif %}{% if visual_transitions %}
+The screen changed to a new view at (s): {{ visual_transitions }}
+{% endif %}{% if silences %}
+Pauses in speech at (s): {{ silences }}
+{% endif %}
 Target chunk duration: {{ target_min }}s to {{ target_max }}s
 
-Identify semantic chunks by specifying breakpoints. Return a JSON object with the following schema:
+Return a JSON object with the following schema:
 {
   "chunks": [
     {
@@ -17,8 +23,9 @@ Identify semantic chunks by specifying breakpoints. Return a JSON object with th
 }
 
 Requirements:
-- Chunks should cover the entire duration [0, {{ duration_sec }}]
+- The first chunk starts at exactly {{ start_sec }} and the last chunk ends at exactly {{ end_sec }}
+- Each chunk starts where the previous one ends, without gaps or overlaps
 - Each chunk should be between {{ target_min }}s and {{ target_max }}s when possible
-- Breakpoints should align with natural pauses or topic transitions in the transcript
+- Place breakpoints between transcript lines, preferring moments where a pause, speaker change, or screen change coincides with a topic transition
 - Rationales should be concise (1-2 sentences)
 - Return ONLY valid JSON, no markdown or additional text

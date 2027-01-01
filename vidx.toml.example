@@ -1,0 +1,112 @@
+# vidx configuration. Copy to ./vidx.toml or ~/.config/vidx/config.toml and keep only what
+# you want to change; everything has a default.
+#
+# API keys are never read from this file. Set them in the environment:
+#   ANTHROPIC_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, CODEX_API_KEY
+# Each of these is only sent to its provider's own https address. For any other base URL,
+# name the variable to use: llm.api_key_env, vision.vlm_api_key_env, asr.api_key_env.
+#
+# Ready-made hardware profiles are at the end of this file.
+
+[asr]
+adapter = "auto"                       # auto | cohere | parakeet_tdt | multitalker_tdt |
+                                       # native_whisper | openai_compatible | whisper_cpp
+model = "cohere-transcribe-2.0-nano"   # preset (`vidx models list`) or a local path
+language = "auto"                      # ISO-639-1 code such as "ja"
+auto_download = true                   # fetch a missing model on first use
+diarize = true                         # label speakers
+diarize_model = "nemotron-3-diarization"
+glossary = []                          # domain terms (Whisper and Parakeet TDT)
+
+[frames]
+detail = "balanced"                    # transcript | efficient | balanced | complete
+periodic_interval_sec = 5.0            # anchor spacing on static screens (>= 10 s unless complete)
+max_frames = 100
+
+[vision]
+scan_fps = 4.0                         # frames per second examined for screen changes
+settle_window_sec = 0.5                # stillness that counts as "the UI has settled"
+ocr_adapter = "auto"                   # auto | apple_vision | windows_ocr | tesseract | none
+ocr_languages = ["jpn", "eng"]
+vlm_adapter = "auto"                   # auto | ollama | openai_compatible | anthropic |
+                                       # codex | codex_api | codex_cli | none
+vlm_base_url = "http://127.0.0.1:11434/v1"
+vlm_model = "qwen3-vl:4b"
+vlm_max_per_chunk = 3
+
+[llm]
+adapter = "auto"                       # auto | ollama | openai_compatible | anthropic |
+                                       # codex | codex_api | codex_cli | heuristic
+                                       # auto: Anthropic if ANTHROPIC_API_KEY is set, else Ollama
+model = ""                             # empty: provider default
+max_concurrency = 4
+
+[segment.semantic]
+target_min_sec = 30.0
+target_max_sec = 90.0
+
+# =========================================================================================
+# Profiles: replace the sections above with one of these, without the leading "#| ".
+# =========================================================================================
+
+# --- profile: NVIDIA RTX 3070 (8 GB), build with `cargo build --release --features cuda`
+# Speech models are unloaded before captioning starts, so each one has the GPU to itself.
+# Setup: vidx models pull cohere-transcribe-2.0
+#        vidx models pull nemotron-3-diarization
+#        ollama pull qwen3-vl:4b
+#| [asr]
+#| adapter = "cohere"
+#| model = "cohere-transcribe-2.0"
+#| gpu = true
+#| diarize = true
+#| diarize_model = "nemotron-3-diarization"
+#|
+#| [vision]
+#| ocr_adapter = "auto"
+#| vlm_adapter = "ollama"
+#| vlm_base_url = "http://127.0.0.1:11434/v1"
+#| vlm_model = "qwen3-vl:4b"
+#|
+#| [llm]
+#| adapter = "ollama"
+#| model = "qwen3-vl:4b"
+#| max_concurrency = 1
+
+# --- profile: Apple Silicon Mac
+# Metal and Apple Vision OCR need no build flags.
+#| [asr]
+#| adapter = "auto"
+#| model = "cohere-transcribe-2.0-nano"
+#| diarize = true
+#|
+#| [vision]
+#| ocr_adapter = "apple_vision"
+#| vlm_adapter = "auto"
+#| vlm_model = "qwen3-vl:4b"
+#|
+#| [llm]
+#| adapter = "auto"
+
+# --- profile: offline
+# The default LLM can send transcripts, on-screen text and questions to Anthropic when
+# ANTHROPIC_API_KEY is set. This profile disables LLM and VLM requests and model downloads.
+# Cache both models first with vidx models pull cohere-transcribe-2.0-nano
+# and vidx models pull nemotron-3-diarization. Omit --codex and remote ASR overrides.
+#| [asr]
+#| adapter = "cohere"
+#| auto_download = false
+#|
+#| [vision]
+#| vlm_adapter = "none"
+#|
+#| [llm]
+#| adapter = "heuristic"
+
+# --- profile: Codex (same as `--codex` on the command line)
+# Uses CODEX_API_KEY / OPENAI_API_KEY if set, else the logged-in `codex` CLI. Transcript
+# text and the selected screenshots are sent to OpenAI; speech recognition stays local.
+#| [vision]
+#| vlm_adapter = "codex"
+#|
+#| [llm]
+#| adapter = "codex"

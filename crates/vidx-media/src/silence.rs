@@ -21,6 +21,7 @@ pub async fn detect_silence(
     let output = Command::new(ffmpeg_path)
         .arg("-i")
         .arg(mp4_path)
+        .args(["-vn", "-nostats"])
         .arg("-af")
         .arg(format!("silencedetect=noise={}dB:d={}", noise_db, duration))
         .arg("-f")
@@ -29,8 +30,7 @@ pub async fn detect_silence(
         .output()
         .map_err(|e| VidxError::Media(format!("ffmpeg silence detection failed: {}", e)))?;
 
-    let stderr = String::from_utf8(output.stderr).unwrap_or_default();
-    parse_silence_output(&stderr)
+    parse_silence_output(&crate::analysis_log(&output, "silence")?)
 }
 
 /// Parse ffmpeg silencedetect stderr output.
@@ -110,5 +110,19 @@ mod tests {
         let output = "No silence detected";
         let intervals = parse_silence_output(output).unwrap();
         assert!(intervals.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_silence_detection_reports_a_failed_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "[ \"$1\" = -version ] && exit 0\necho broken packet >&2; exit 1";
+        let ffmpeg = crate::testing::script(dir.path(), "ffmpeg", body);
+
+        let error = detect_silence(&ffmpeg, Path::new("a.mp4"), -30.0, 0.5)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("broken packet"), "{error}");
     }
 }

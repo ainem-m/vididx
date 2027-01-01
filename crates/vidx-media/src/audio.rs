@@ -4,6 +4,9 @@ use std::process::Command;
 use vidx_core::VidxError;
 
 /// Extract audio from video and convert to 16kHz mono WAV.
+///
+/// Position in the WAV equals time in the video: silence is written where the audio track
+/// starts late or has gaps, since transcript times are matched against screenshots.
 pub async fn extract_audio(
     ffmpeg_path: &str,
     mp4_path: &Path,
@@ -27,6 +30,7 @@ pub async fn extract_audio(
     let output = Command::new(ffmpeg_path)
         .arg("-i")
         .arg(mp4_path)
+        .args(["-af", "aresample=async=1:first_pts=0"])
         .arg("-ac")
         .arg("1")
         .arg("-ar")
@@ -80,5 +84,40 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err(VidxError::ToolNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_extract_audio_keeps_a_late_start_on_the_video_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("late.mp4");
+        let encoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=4"])
+            .args(["-itsoffset", "2", "-f", "lavfi", "-i", "sine=duration=2"])
+            .args(["-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if matches!(&encoded, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("skipped: install ffmpeg to encode the test video");
+            return;
+        }
+        assert!(
+            encoded.unwrap().success(),
+            "ffmpeg failed to encode the test video"
+        );
+        let wav = dir.path().join("audio.wav");
+
+        extract_audio("ffmpeg", &video, &wav).await.unwrap();
+
+        let bytes = std::fs::read(&wav).unwrap();
+        let data = bytes.windows(4).position(|id| id == b"data").unwrap() + 8;
+        let samples = bytes[data..]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        let first_sound = samples.iter().position(|s| s.abs() > 200).unwrap() as f64 / 16_000.0;
+        assert!((first_sound - 2.0).abs() < 0.1, "{first_sound}");
+        let duration = samples.len() as f64 / 16_000.0;
+        assert!((duration - 4.0).abs() < 0.1, "{duration}");
     }
 }

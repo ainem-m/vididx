@@ -20,6 +20,7 @@ pub async fn detect_scene_changes(
     let output = Command::new(ffmpeg_path)
         .arg("-i")
         .arg(mp4_path)
+        .args(["-an", "-nostats"])
         .arg("-vf")
         .arg(format!("select='gt(scene,{})',showinfo", threshold))
         .arg("-f")
@@ -28,8 +29,7 @@ pub async fn detect_scene_changes(
         .output()
         .map_err(|e| VidxError::Media(format!("ffmpeg scene detection failed: {}", e)))?;
 
-    let stderr = String::from_utf8(output.stderr).unwrap_or_default();
-    parse_scene_output(&stderr)
+    parse_scene_output(&crate::analysis_log(&output, "scene")?)
 }
 
 /// Parse ffmpeg scene detection output (showinfo).
@@ -44,7 +44,8 @@ fn parse_scene_output(output: &str) -> Result<Vec<SceneChange>, VidxError> {
     let pts_time_regex = Regex::new(r"pts_time:([\d.]+)")
         .map_err(|e| VidxError::Vision(format!("Regex compilation error: {}", e)))?;
 
-    for line in output.lines() {
+    // ffmpeg also prints time=... in its progress lines, even on a static screen.
+    for line in output.lines().filter(|line| line.contains("showinfo")) {
         if let Some(caps) = timecode_regex.captures(line) {
             if let Ok(at_sec) = parse_timecode(&caps[1]) {
                 changes.push(SceneChange {
@@ -119,9 +120,31 @@ mod tests {
     }
 
     #[test]
+    fn test_progress_times_are_not_scene_changes() {
+        let log = "[Parsed_showinfo_1 @ ...] n:0 pts:60 pts_time:6\nframe=1 time=00:00:06.10";
+        let changes = parse_scene_output(log).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].at_sec, 6.0);
+    }
+
+    #[test]
     fn test_parse_scene_empty() {
         let output = "";
         let changes = parse_scene_output(output).unwrap();
         assert!(changes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scene_detection_reports_a_failed_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "[ \"$1\" = -version ] && exit 0\necho broken packet >&2; exit 1";
+        let ffmpeg = crate::testing::script(dir.path(), "ffmpeg", body);
+
+        let error = detect_scene_changes(&ffmpeg, Path::new("a.mp4"), 0.3)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("broken packet"), "{error}");
     }
 }

@@ -1,11 +1,12 @@
-use vidx_core::{CoarseSegment, SceneChange, SilenceInterval, TranscriptTimeline, VidxError};
+use vidx_core::{CoarseSegment, SilenceInterval, TranscriptTimeline, VidxError};
+
+use crate::signals::BoundarySignals;
 
 /// Coarse segmentation: divide video into ~300s segments, snapping to auxiliary signals.
 pub fn coarse_segment(
     duration_sec: f64,
     transcript: &TranscriptTimeline,
-    silence_intervals: &[SilenceInterval],
-    scene_changes: &[SceneChange],
+    signals: &BoundarySignals<'_>,
     max_duration: f64,
     snap_window: f64,
 ) -> Result<Vec<CoarseSegment>, VidxError> {
@@ -20,18 +21,13 @@ pub fn coarse_segment(
     while current_start < duration_sec {
         let mut segment_end = (current_start + max_duration).min(duration_sec);
 
-        // Try to snap to auxiliary signals within snap_window
-        let snap_start = current_start;
-        let snap_end = (current_start + max_duration + snap_window).min(duration_sec);
-
-        if let Some(new_end) = find_snap_point(
-            segment_end,
-            snap_start,
-            snap_end,
-            silence_intervals,
-            scene_changes,
-        ) {
-            segment_end = new_end;
+        // The video's own end needs no snapping; moving it would only add a stray segment.
+        if segment_end < duration_sec {
+            let snap_start = (segment_end - snap_window).max(current_start);
+            let snap_end = (segment_end + snap_window).min(duration_sec);
+            if let Some(new_end) = find_snap_point(segment_end, snap_start, snap_end, signals) {
+                segment_end = new_end;
+            }
         }
 
         // Ensure segment_end is at least slightly past segment_start
@@ -40,7 +36,7 @@ pub fn coarse_segment(
         }
 
         // Collect transcript text for this segment
-        let transcript_text = collect_transcript(transcript, current_start, segment_end);
+        let transcript_text = transcript.text_in_range(current_start, segment_end);
 
         segments.push(CoarseSegment {
             index: segment_index,
@@ -87,61 +83,33 @@ pub fn coarse_segment(
     Ok(segments)
 }
 
-/// Find a snap point near the target boundary.
+/// Signal closest to `target` within the window, preferring later in case of tie.
 fn find_snap_point(
     target: f64,
     window_start: f64,
     window_end: f64,
-    silence_intervals: &[SilenceInterval],
-    scene_changes: &[SceneChange],
+    signals: &BoundarySignals<'_>,
 ) -> Option<f64> {
-    let mut candidates = Vec::new();
-
-    // Add silence boundaries
-    for si in silence_intervals {
-        if si.start_sec >= window_start && si.start_sec <= window_end {
-            candidates.push(si.start_sec);
-        }
-        if si.end_sec >= window_start && si.end_sec <= window_end {
-            candidates.push(si.end_sec);
-        }
-    }
-
-    // Add scene changes
-    for sc in scene_changes {
-        if sc.at_sec >= window_start && sc.at_sec <= window_end {
-            candidates.push(sc.at_sec);
-        }
-    }
-
-    // Find closest to target, preferring later in case of tie
-    candidates
+    signals
+        .silences
         .iter()
+        .flat_map(|SilenceInterval { start_sec, end_sec }| [*start_sec, *end_sec])
+        .chain(signals.scene_changes.iter().map(|change| change.at_sec))
+        .chain(signals.speaker_turns.iter().map(|turn| turn.at_sec))
+        .chain(signals.visual_transitions.iter().copied())
+        .filter(|at_sec| (window_start..=window_end).contains(at_sec))
         .min_by(|a, b| {
-            let dist_a = (**a - target).abs();
-            let dist_b = (**b - target).abs();
-            match dist_a.partial_cmp(&dist_b).unwrap() {
-                std::cmp::Ordering::Equal => b.partial_cmp(a).unwrap(),
-                other => other,
-            }
+            (a - target)
+                .abs()
+                .total_cmp(&(b - target).abs())
+                .then(b.total_cmp(a))
         })
-        .copied()
-}
-
-/// Collect transcript segments within time range.
-fn collect_transcript(timeline: &TranscriptTimeline, start_sec: f64, end_sec: f64) -> String {
-    timeline
-        .segments
-        .iter()
-        .filter(|seg| seg.start_sec < end_sec && seg.end_sec > start_sec)
-        .map(|seg| seg.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vidx_core::SpeakerTurn;
 
     #[test]
     fn test_coarse_segment_basic() {
@@ -150,8 +118,7 @@ mod tests {
         let result = coarse_segment(
             100.0,
             &transcript,
-            &[],
-            &[],
+            &BoundarySignals::default(),
             50.0, // max_duration
             10.0,
         );
@@ -176,8 +143,10 @@ mod tests {
         let result = coarse_segment(
             100.0,
             &transcript,
-            &silence,
-            &[],
+            &BoundarySignals {
+                silences: &silence,
+                ..BoundarySignals::default()
+            },
             50.0,
             10.0, // snap_window: 40-60 window around 50
         );
@@ -192,7 +161,7 @@ mod tests {
     fn test_coarse_segment_continuity() {
         let transcript = TranscriptTimeline { segments: vec![] };
 
-        let result = coarse_segment(300.0, &transcript, &[], &[], 100.0, 10.0);
+        let result = coarse_segment(300.0, &transcript, &BoundarySignals::default(), 100.0, 10.0);
 
         assert!(result.is_ok());
         let segs = result.unwrap();
@@ -205,7 +174,38 @@ mod tests {
     fn test_coarse_segment_zero_duration() {
         let transcript = TranscriptTimeline { segments: vec![] };
 
-        let result = coarse_segment(0.0, &transcript, &[], &[], 100.0, 10.0);
+        let result = coarse_segment(0.0, &transcript, &BoundarySignals::default(), 100.0, 10.0);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_coarse_segment_short_video_is_not_split_by_far_signals() {
+        let transcript = TranscriptTimeline { segments: vec![] };
+        let signals = BoundarySignals {
+            visual_transitions: &[10.0, 40.0, 55.0],
+            ..BoundarySignals::default()
+        };
+        let segments = coarse_segment(60.0, &transcript, &signals, 300.0, 30.0).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].end_sec, 60.0);
+    }
+
+    #[test]
+    fn test_coarse_segment_snaps_to_speaker_turn_and_visual_transition() {
+        let transcript = TranscriptTimeline { segments: vec![] };
+        let turns = [SpeakerTurn {
+            at_sec: 96.0,
+            from_speaker: "speaker_0".to_string(),
+            to_speaker: "speaker_1".to_string(),
+        }];
+        let signals = BoundarySignals {
+            speaker_turns: &turns,
+            visual_transitions: &[50.0, 203.0],
+            ..BoundarySignals::default()
+        };
+        let segments = coarse_segment(290.0, &transcript, &signals, 100.0, 10.0).unwrap();
+        let ends = segments.iter().map(|s| s.end_sec).collect::<Vec<_>>();
+        assert_eq!(ends[..2], [96.0, 203.0]);
+        assert_eq!(ends.last(), Some(&290.0));
     }
 }
